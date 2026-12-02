@@ -6696,9 +6696,12 @@ const CURATED_LEARNING_AI: CuratedLearningItem[] = [
 // and seven new 谭成义 cards added （罗马尼亚硬拉、健腹轮、高脚杯深蹲、
 // 杠铃卧推、上斜哑铃卧推、保加利亚蹲、臀推 — the last three from
 // 凯圣王-account videos co-presented by 谭成义， noted on the card).
-// 13 of the 19 cards are 谭成义 tutorials; the remaining six
-// （俯卧撑、引体向上、杠铃深蹲、臀桥、平板支撑、死虫式） still carry
+// 14 of the 19 cards are 谭成义 tutorials; the remaining five
+// （俯卧撑、杠铃深蹲、臀桥、平板支撑、死虫式） still carry
 // athletePending （选手教学待补充） with their old links kept as 过渡保留.
+// 引体向上 joined in 2026-12-02: 载波cosw edit BV1aV7W6YEhA 约 08:40–12:41
+// （user rule relaxed 2026-12-02: any video with 谭成义 teaching counts,
+// even someone else's edit — card says so honestly).
 // 单腿硬拉 was NOT added: the only playback evidence is its title card
 // (BV17aovBqEdg at 10:06 / 20:06) — no verified equipment or movement
 // detail, so no card was invented for it. Card points not shown in the
@@ -6812,12 +6815,12 @@ export const FITNESS_ITEMS: FitnessItemData[] = [
       "缓慢有控制地下放，不自由落体",
     ],
     commonMistake: "耸肩硬拉，或靠摆动借力、只做半程",
-    videoUrl: "https://www.bilibili.com/video/BV1Guh667E4P/",
-    videoNote: "现有链接为过渡保留，非选手教学",
-    instructor: null,
-    videoTitle: null,
-    athletePending: true,
-    tanChengyi: false,
+    videoUrl: "https://www.bilibili.com/video/BV1aV7W6YEhA/",
+    videoNote: "载波cosw 账号发布剪辑版、谭成义本人讲解；引体向上段约 08:40–12:41；卡片要点为编辑补充，非讲解者原话",
+    instructor: "谭成义（载波cosw 剪辑版）",
+    videoTitle: "谭成义新手四分化-背",
+    athletePending: false,
+    tanChengyi: true,
   },
   {
     name: "哑铃划船",
@@ -8199,7 +8202,7 @@ export const Actions = {
 
   getFitness: defineAction({
     description:
-      "Returns the 健身 (fitness) column: nineteen hand-verified free Chinese video tutorials for basic exercises, grouped 胸 (4) / 背 (2) / 腿臀 (7) / 肩 (2) / 核心 (4), covering bodyweight and common gym equipment. Each card carries 动作名称、所需器械、起始姿势、动作要点 (2–3)、一个常见错误、示范直达链接 (Bilibili; the plank demo is English-narrated with Chinese subtitles, noted on the card), plus 讲解者 and 视频标题 when the tutorial is a verified athlete's. Thirteen cards link to 谭成义 tutorials (nine from his own account, four co-presented on the 凯圣王 account); the other six keep their existing links as 过渡保留 and carry athletePending=true （选手教学待补充）. Persistent curated content: it never rotates with the daily refresh, and the column is 动作教学 only — deliberately no training plan and no check-in feature.",
+      "Returns the 健身 (fitness) column: nineteen hand-verified free Chinese video tutorials for basic exercises, grouped 胸 (4) / 背 (2) / 腿臀 (7) / 肩 (2) / 核心 (4), covering bodyweight and common gym equipment. Each card carries 动作名称、所需器械、起始姿势、动作要点 (2–3)、一个常见错误、示范直达链接 (Bilibili; the plank demo is English-narrated with Chinese subtitles, noted on the card), plus 讲解者 and 视频标题 when the tutorial is a verified athlete's. Fourteen cards link to 谭成义 tutorials (nine from his own account, four co-presented on the 凯圣王 account, one in a 载波cosw edit with 谭成义 teaching); the other five keep their existing links as 过渡保留 and carry athletePending=true （选手教学待补充）. Persistent curated content: it never rotates with the daily refresh, and the column is 动作教学 only — deliberately no training plan and no check-in feature.",
     request: z.object({}),
     response: z.object({
       items: z.array(fitnessItemSchema),

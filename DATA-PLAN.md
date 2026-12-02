@@ -500,3 +500,8 @@ Imagery not needed: a text-first broadsheet news page — headlines, rankings an
 - 计数：A4 是 1 换 1，B1 新增 1 门；合并列表 27 → 28 条，英语筛选 7 → 8 条（随时可学精选 20 → 21 门）。`getLearning` 描述里“englishTopic 标 7 门 / 合并列表 27 条 / 英语 7 + 高数 8 + 政治 3 + 信息技术 2 = 20 门”三处仍是旧数，本轮未改，待后续顺手更新。
 - 自托管同步：本地工作副本改动即本轮改动（远端 head 865e3c32 为上一轮；本轮尚未推送）。`config/feeds.json`、`config/columns.json` 不改。未用 `bun run build`。
 - 验证：`bun run typecheck` 通过（客户端与服务端均干净）。计数脚本（读本地 actions.ts 文本、按数组起止标记切分，bun 跑）：anytime 21 条、AI 7 条，合并 28 条；englishTopic 8 条；B1 字段齐全；A4 三处 URL 均为 /learn/ 链接，A5 未动；刷新标签仍为 3×/day 文案。禁词扫描：新增卡片无「江西专升本真题」「附答案」「可回放」「无需登录可看正课」「2026·往年参考」「1,269,973」。
+
+## 健身栏引体向上换谭成义教学（剪辑版） (2026-12-02 edit)
+- Brief: 用户 2026-12-02 要求健身栏不定时的更新谭成义教学视频，抖音＋哔哩哔哩都查；同日放宽规则为“只要视频里有谭成义在教学的都要”，不再限本人账号原视频。引体向上此前标「选手教学待补充」，本轮换成谭成义教学剪辑版；杠铃深蹲不改（该视频里没有真正的颈前深蹲教学、只有约 30 秒提及，加不了，等用户另外定）。
+- Change (`server/src/actions.ts`): 引体向上卡 videoUrl → `https://www.bilibili.com/video/BV1aV7W6YEhA/`（《谭成义新手四分化-背》，载波cosw 账号发布剪辑版、谭成义本人讲解；引体向上段约 08:40–12:41，实播核对：08:40 他说“第三个动作是我们的引体向上”，12:41 进入第四个动作窄握坐姿划船，播放器章节一致）；videoNote「载波cosw 账号发布剪辑版、谭成义本人讲解；引体向上段约 08:40–12:41；卡片要点为编辑补充，非讲解者原话」；instructor「谭成义（载波cosw 剪辑版）」；videoTitle「谭成义新手四分化-背」；athletePending true → false；tanChengyi false → true。卡片其余字段（器械、起始姿势、要点、常见错误）不动。注释块与 `getFitness` 描述同步：谭成义卡 13 → 14 张（9 张本人账号、4 张凯圣王联合讲解、1 张载波cosw 剪辑版），待补充 6 → 5 张（俯卧撑、杠铃深蹲、臀桥、平板支撑、死虫式）。客户端「只看谭成义」计数为动态过滤（`tanCount`），无需改。`config/` 不改。
+- 验证：针对性测试（`/tmp/test-pullups-round.ts`，直接 import 真实 `FITNESS_ITEMS`）：24/24 通过——健身 19 张、分组胸 4 / 背 2 / 腿臀 7 / 肩 2 / 核心 4、tanChengyi true 14 / false 5、待补充 5 张名全对、引体向上链接/时间点/剪辑版标注/标题全对、其余 18 张卡链接未动（抽查 7 张）、杠铃深蹲仍待补充。`bun run typecheck` 通过（客户端与服务端均干净）。
