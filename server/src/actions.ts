@@ -4093,9 +4093,14 @@ export function isVisaStatisticsOnlyNews(it: OverseasItem): boolean {
   if (it.kind !== "news") return false;
   const text = `${it.title} ${it.whatChanged ?? ""} ${it.points.join(" ")}`;
   // A signal is required: visa statistics moving, or a proposal-only item.
+  // (2026-12-04 Sohu case: the item's wording was 获批数量 / 获批总量 /
+  // 总量 — "Sponsored study 签证获批总量约 33.6 万份、同比降 23%，硕士减
+  // 29%，较 2023 年 6 月峰值低 49%" — none of 申请量 / 发放量 / 签发量 /
+  // 获批率 matched, so it pinned. Bare 获批 / 获签 / 总量 and the 数
+  // variants of 发放 / 签发, plus bare 降 / 升 as movement, close it.)
   const statsZh =
-    /(申请量|申请人数|申请数|拒签率|获签率|获批率|批准率|通过率|发放量|签发量)/.test(text) &&
-    /(下降|上升|增长|减少|同比|环比|%|％)/.test(text);
+    /(申请量|申请人数|申请数|拒签率|获签率|获批率|批准率|通过率|发放量|签发量|获批|获签|总量|签发数|发放数)/.test(text) &&
+    /(下降|上升|增长|减少|同比|环比|降|升|%|％)/.test(text);
   const statsEn =
     /\b(visa applications?|visa refusals?|visa approvals?|visa grants?|application volumes?)\b/i.test(text) &&
     /(%|\b(?:fell|fall|falls|falling|plunge[sd]?|drop(?:s|ped)?|rose|rise[sn]?|risen|declin\w+|increas\w+|slump\w*|surg\w+)\b)/i.test(text);
