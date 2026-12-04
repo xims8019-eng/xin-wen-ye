@@ -624,8 +624,16 @@ async function resolveGnShared(ctx: Ctx, url: string): Promise<string | null> {
 // Cache helpers (one snapshot row per key, replaced on refresh)
 // ---------------------------------------------------------------------------
 
-const NEWS_TTL_MS = 45 * 60 * 1000;
-const FEED_TTL_MS = 60 * 60 * 1000;
+// Cache TTL, aligned to the 3x/day refresh (2026-12-04 refresh-speed round):
+// the cron runs 08:02 / 13:02 / 19:02, 5h apart, but the old 45/60-min TTL
+// expired between runs, so every mid-interval page open paid a full cold
+// reload of every column (~45s for the slowest). 290 min sits just under
+// the 5h interval, so a cron refresh always lands before the cache goes
+// stale. Manual refresh and per-column 「刷新」 buttons pass force:true
+// and are unaffected by the TTL.
+const CACHE_TTL_MS = 290 * 60 * 1000;
+const NEWS_TTL_MS = CACHE_TTL_MS;
+const FEED_TTL_MS = CACHE_TTL_MS;
 
 async function readCache<T>(ctx: Ctx, key: string, ttlMs: number): Promise<{ data: T; asOf: string } | null> {
   const db = ctx.db;
@@ -657,6 +665,100 @@ async function writeCache(ctx: Ctx, key: string, data: unknown): Promise<string>
   return now.toISOString();
 }
 
+// --- Stale-while-revalidate (2026-12-04 refresh-speed round) ---------------
+// A stale read used to pay a full cold reload before answering (~45s for
+// the slowest column on an expired open). Now it answers with the old
+// payload at once and refreshes behind it:
+//
+//  - Vercel serverless has NO waitUntil: api/action.ts and api/cron.ts are
+//    plain node:http handlers with no lifecycle context, so a background
+//    reload fired after the response may be frozen before it finishes.
+//    The background reload below is therefore best-effort only.
+//  - The pending flag (swr:pending:v1, cache key -> timestamp) is the
+//    reliable half: a later read that still finds a stale cache AND a
+//    pending flag performs the reload synchronously instead of serving
+//    stale again. At most one read per staleness episode pays the reload,
+//    and a frozen background reload is never silently lost.
+//  - An in-process Set dedupes concurrent background reloads of the same
+//    key inside one warm instance.
+const SWR_PENDING_KEY = "swr:pending:v1";
+const swrInflight = new Set<string>();
+
+/** Pure read decision, unit-tested: fresh wins; stale without a pending flag serves the old payload; anything else reloads synchronously. */
+export type SwrReadDecision = "fresh" | "serve-stale" | "reload-sync";
+export function decideStaleRead(args: { hasFresh: boolean; hasStale: boolean; pending: boolean }): SwrReadDecision {
+  if (args.hasFresh) return "fresh";
+  if (!args.hasStale) return "reload-sync";
+  return args.pending ? "reload-sync" : "serve-stale";
+}
+
+async function readSwrPending(ctx: Ctx): Promise<Record<string, string>> {
+  return (await readCacheStale<Record<string, string>>(ctx, SWR_PENDING_KEY))?.data ?? {};
+}
+
+/** Marks key pending; returns false when it was already pending (no second background reload). */
+async function markSwrPending(ctx: Ctx, key: string): Promise<boolean> {
+  try {
+    const pending = await readSwrPending(ctx);
+    if (pending[key]) return false;
+    pending[key] = new Date().toISOString();
+    await writeCache(ctx, SWR_PENDING_KEY, pending);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clearSwrPending(ctx: Ctx, key: string): Promise<void> {
+  try {
+    const pending = await readSwrPending(ctx);
+    if (!pending[key]) return;
+    delete pending[key];
+    await writeCache(ctx, SWR_PENDING_KEY, pending);
+  } catch {
+    // bookkeeping only
+  }
+}
+
+/**
+ * Fires a forced reload without awaiting it (best-effort: the serverless
+ * runtime may freeze it after the response). The pending flag is cleared
+ * only when the reload actually landed a fresh cache row, so a frozen or
+ * failed background reload leaves the flag for the next read, which then
+ * reloads synchronously.
+ */
+function triggerSwrReload(ctx: Ctx, key: string, reload: () => Promise<unknown>): void {
+  if (swrInflight.has(key)) return;
+  swrInflight.add(key);
+  void reload()
+    .then(async () => {
+      const fresh = await readCache(ctx, key, CACHE_TTL_MS).catch(() => null);
+      if (fresh) await clearSwrPending(ctx, key);
+    })
+    .catch(() => {
+      // best-effort only — the pending flag stays for the next read
+    })
+    .finally(() => {
+      swrInflight.delete(key);
+    });
+}
+
+// --- meta:status write lock (2026-12-04 refresh-speed round) ---------------
+// With the three columns loading in parallel, their meta:status
+// read-modify-write helpers (markColumnEnrichSuccess / markColumnEnrichError
+// / the two inline recordEnrichError recorders / noteRefreshFailure) can
+// otherwise race and one column's write can silently drop another's. All
+// five run their read+write inside this per-process chain.
+let metaStatusQueue: Promise<void> = Promise.resolve();
+function withMetaStatusLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = metaStatusQueue.then(fn);
+  metaStatusQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
 /**
  * Records the most recent content-fetch failure time AND its source
  * (分类:<id> / 订阅:<key> / 学习 / 江西专升本 / 海外 / 我关注的世界), so the
@@ -665,6 +767,7 @@ async function writeCache(ctx: Ctx, key: string, data: unknown): Promise<string>
  * deriveStatusErrors). Content itself stays on the previous version.
  */
 async function noteRefreshFailure(ctx: Ctx, source: string): Promise<void> {
+  return withMetaStatusLock(async (): Promise<void> => {
   try {
     const db = ctx.db;
     const rows = await db.select().from(schema.cacheSnapshots).where(eq(schema.cacheSnapshots.key, "meta:status")).limit(1);
@@ -677,6 +780,7 @@ async function noteRefreshFailure(ctx: Ctx, source: string): Promise<void> {
   } catch {
     // bookkeeping only — never break a load over it
   }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +805,36 @@ function sleepMs(ms: number): Promise<void> {
 // cache write behind another column.
 const ENRICH_BATCH_GAP_MS = 5000;
 const ENRICH_429_BACKOFF_MS = 8000;
+
+// --- Cross-column enrichment pacing (2026-12-04 refresh-speed round) ------
+// refreshAll now runs the three enriched columns' FETCH phases in parallel
+// (item 4), so their enrichment batches must share ONE slot: batches across
+// columns never overlap, and at least ENRICH_BATCH_GAP_MS (5s) passes
+// between the end of one batch and the start of the next — the same serial
+// + 5s-gap pacing the columns already had internally, now enforced globally
+// so a parallel refresh stays under the free Gemini tier's 15 calls/minute
+// cap. Batch size (5 learning/Jiangxi, 3 overseas), the 429-once retry
+// inside completeEnrichment, and the per-batch cache save are unchanged.
+// The chain survives a throwing batch: the next batch still runs.
+let enrichSlot: Promise<void> = Promise.resolve();
+let lastEnrichBatchEndAt = 0;
+export async function runEnrichBatchSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const run = enrichSlot.then(async () => {
+    const wait =
+      lastEnrichBatchEndAt > 0 ? ENRICH_BATCH_GAP_MS - (Date.now() - lastEnrichBatchEndAt) : 0;
+    if (wait > 0) await sleepMs(wait);
+    try {
+      return await fn();
+    } finally {
+      lastEnrichBatchEndAt = Date.now();
+    }
+  });
+  enrichSlot = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
 
 function isRateLimitError(e: unknown): boolean {
   const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
@@ -1166,6 +1300,7 @@ async function recordRefreshRun(ctx: Ctx, run: RefreshRunRecord): Promise<void> 
  * success never "recovers" another column's error.
  */
 async function markColumnEnrichSuccess(ctx: Ctx, column: ColumnKey): Promise<void> {
+  return withMetaStatusLock(async (): Promise<void> => {
   try {
     const prev = await readMetaStatus(ctx);
     const columns = columnStatusesOf(prev);
@@ -1207,6 +1342,7 @@ async function markColumnEnrichSuccess(ctx: Ctx, column: ColumnKey): Promise<voi
   } catch {
     // bookkeeping only
   }
+  });
 }
 
 /**
@@ -1216,6 +1352,7 @@ async function markColumnEnrichSuccess(ctx: Ctx, column: ColumnKey): Promise<voi
  * which column the top-level error belongs to.
  */
 async function markColumnEnrichError(ctx: Ctx, column: ColumnKey, e: unknown): Promise<void> {
+  return withMetaStatusLock(async (): Promise<void> => {
   try {
     const prev = await readMetaStatus(ctx);
     const columns = columnStatusesOf(prev);
@@ -1233,6 +1370,7 @@ async function markColumnEnrichError(ctx: Ctx, column: ColumnKey, e: unknown): P
   } catch {
     // bookkeeping only — never break a load over it
   }
+  });
 }
 
 /**
@@ -1463,7 +1601,7 @@ interface LearningItem {
   itTopic?: boolean;
 }
 
-const LEARNING_TTL_MS = 45 * 60 * 1000;
+const LEARNING_TTL_MS = CACHE_TTL_MS;
 
 const BING_QFT = "qft=interval%3d%228%22"; // Bing News: past month only
 function bingNewsUrl(query: string): string {
@@ -2227,9 +2365,8 @@ async function loadLearning(
     // Guard against payloads written by older builds: missing link fields, or
     // any item still carrying a relay link (Google News / Bing apiclick) as
     // its stored URL — those payloads must be rebuilt, never served.
-    if (
-      cached &&
-      cached.data.every(
+    const guardOk = (data: LearningItem[]) =>
+      data.every(
         (it) =>
           it.readUrl !== undefined &&
           it.blockedReason !== undefined &&
@@ -2237,10 +2374,28 @@ async function loadLearning(
           !isBingClick(it.url) &&
           !isGnRelay(it.readUrl ?? "") &&
           !isMsnUrl(it.url),
-      )
-    ) {
+      );
+    if (cached && guardOk(cached.data)) {
       return { items: cached.data, asOf: cached.asOf };
     }
+    // Stale-while-revalidate (2026-12-04 refresh-speed round): an expired
+    // cache still answers at once with the old payload and refreshes behind
+    // it (see the SWR note at the cache helpers); only when a previous
+    // background reload never landed (pending flag) does this read pay the
+    // synchronous reload. A payload failing the guard above is never served stale.
+    const stale = await readCacheStale<LearningItem[]>(ctx, "learning:all:v3");
+    const pending = (await readSwrPending(ctx))["learning:all:v3"] !== undefined;
+    if (
+      stale &&
+      guardOk(stale.data) &&
+      decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale"
+    ) {
+      if (await markSwrPending(ctx, "learning:all:v3")) {
+        triggerSwrReload(ctx, "learning:all:v3", () => loadLearning(ctx, true));
+      }
+      return { items: stale.data, asOf: stale.asOf };
+    }
+    if (pending) await clearSwrPending(ctx, "learning:all:v3");
   }
 
   // 1) Fetch all sources in parallel; a failing source just contributes nothing.
@@ -2425,6 +2580,7 @@ async function loadLearning(
   const recordEnrichError = async (e: unknown, batchStart: number) => {
     if (enrichErrorRecorded) return;
     enrichErrorRecorded = true;
+    return withMetaStatusLock(async (): Promise<void> => {
     try {
       const db = ctx.db;
       const rows = await db.select().from(schema.cacheSnapshots).where(eq(schema.cacheSnapshots.key, "meta:status")).limit(1);
@@ -2453,6 +2609,7 @@ async function loadLearning(
     } catch {
       // ignore bookkeeping failures
     }
+    });
   };
   // Fold one batch result into the persistent enrichment store. Runs per
   // batch (not once at the end), so a run killed after batch N keeps
@@ -2541,8 +2698,10 @@ async function loadLearning(
     // Out of budget: stop starting batches — the rest stay fresh, so the
     // next refresh resumes from the unfinished batches.
     if (!budgetCanStartBatch(budget)) break;
-    if (bi > 0) await sleepMs(ENRICH_BATCH_GAP_MS);
-    await enrichBatch(batch, bi * 5);
+    // Serial + 5s gap via the shared cross-column slot (2026-12-04
+    // refresh-speed round): the per-column sleep is replaced by the global
+    // gate, so batches from the three parallel columns never overlap.
+    await runEnrichBatchSerialized(() => enrichBatch(batch, bi * 5));
   }
 
   // Results were already folded into the persistent enrichment store per
@@ -2789,7 +2948,7 @@ interface JiangxiItem {
 }
 
 type JiangxiNoticeKind = "formal2028" | "reference" | "unconfirmed";
-const JIANGXI_TTL_MS = 60 * 60 * 1000;
+const JIANGXI_TTL_MS = CACHE_TTL_MS;
 const JIANGXI_QUERIES = [
   "江西专升本 招生 考试院",
   "江西省教育考试院 专升本",
@@ -3125,6 +3284,19 @@ async function loadJiangxi(
   if (!force) {
     const cached = await readCache<JiangxiItem[]>(ctx, "jiangxi:all:v5", JIANGXI_TTL_MS);
     if (cached) return { items: cached.data, asOf: cached.asOf };
+    // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
+    // note at the cache helpers — an expired cache answers at once with the
+    // old payload and refreshes behind it; a pending flag means a previous
+    // background reload never landed, so this read reloads synchronously.
+    const stale = await readCacheStale<JiangxiItem[]>(ctx, "jiangxi:all:v5");
+    const pending = (await readSwrPending(ctx))["jiangxi:all:v5"] !== undefined;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+      if (await markSwrPending(ctx, "jiangxi:all:v5")) {
+        triggerSwrReload(ctx, "jiangxi:all:v5", () => loadJiangxi(ctx, true));
+      }
+      return { items: stale.data, asOf: stale.asOf };
+    }
+    if (pending) await clearSwrPending(ctx, "jiangxi:all:v5");
   }
   const raw: FeedItem[] = [];
   let fetchOk = false;
@@ -3275,12 +3447,13 @@ async function loadJiangxi(
   const batches: FeedItem[][] = [];
   for (let s = 0; s < fresh.length; s += 5) batches.push(fresh.slice(s, s + 5));
   // Serial, paced (2026-11-23): one batch at a time with a pause between
-  // batches — see the pacing note at completeEnrichment. Out of budget:
-  // stop starting batches; the rest stay fresh for the next run.
+  // batches — since the 2026-12-04 refresh-speed round the pause is the
+  // shared cross-column slot, not a per-column sleep (see the pacing note
+  // at completeEnrichment). Out of budget: stop starting batches; the rest
+  // stay fresh for the next run.
   for (const [bi, b] of batches.entries()) {
     if (!budgetCanStartBatch(budget)) break;
-    if (bi > 0) await sleepMs(ENRICH_BATCH_GAP_MS);
-    await enrichBatch(b, bi * 5);
+    await runEnrichBatchSerialized(() => enrichBatch(b, bi * 5));
   }
   const droppedUrls = new Set((await readCacheStale<string[]>(ctx, "jiangxi:dropped:v1"))?.data ?? []);
 
@@ -3435,7 +3608,78 @@ interface OverseasItem {
 
 type OverseasCategory = "study" | "work_visa";
 type OverseasStage = "prepare" | "diploma" | "bachelor" | "intern" | "direct" | "overseas_job" | "general";
-const OVERSEAS_TTL_MS = 60 * 60 * 1000;
+const OVERSEAS_TTL_MS = CACHE_TTL_MS;
+
+// --- Overseas empty-summary retry cap (2026-12-04 refresh-speed round) -----
+// An item the model already enriched but left with an empty Chinese summary
+// (whatChanged null / no points) used to be retried on EVERY refresh —
+// forever, even when the model kept returning nothing. Now it gets at most
+// OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES more attempts for the SAME source
+// summary; after that it is left alone (served with the existing fallback —
+// raw summary under 要点, never blank — the failure fallback is unchanged)
+// and the retry marker is cleared as soon as the item gains a real enriched
+// summary or its source summary text changes (new hash = fresh allowance).
+// The per-URL counts live in overseas:enrich:retries:v1, keyed by URL with
+// the summary hash they were counted against.
+const OVERSEAS_ENRICH_RETRY_KEY = "overseas:enrich:retries:v1";
+export const OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES = 2;
+
+export function hashSummaryText(text: string): number {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) hash = ((hash * 31) + text.charCodeAt(i)) | 0;
+  return hash;
+}
+
+/** Retries left for an already-enriched-but-empty item with this summary text. */
+export function overseasEmptySummaryRetriesLeft(
+  record: { n: number; summaryHash: number } | undefined,
+  summaryHash: number,
+): number {
+  if (!record || record.summaryHash !== summaryHash) return OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES;
+  return Math.max(0, OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES - record.n);
+}
+
+/**
+ * After one attempted enrich batch, count the still-empty retries and clear
+ * markers that no longer apply. Only called for batches that actually ran
+ * (the loop gates on the budget first), so a batch skipped for budget never
+ * burns an attempt. Title-only items (no source summary) are never counted:
+ * they are not retried for a summary that cannot exist.
+ */
+async function noteOverseasEmptySummaryRetries(
+  ctx: Ctx,
+  store: Record<string, OverseasEnrichEntry>,
+  batch: FeedItem[],
+  records: Record<string, { n: number; summaryHash: number }>,
+): Promise<void> {
+  let changed = false;
+  for (const it of batch) {
+    const e = store[it.url];
+    const has = !!(it.summary && it.summary.trim());
+    if (!e || !e.keep) {
+      if (records[it.url]) {
+        delete records[it.url];
+        changed = true;
+      }
+      continue;
+    }
+    if (e.whatChanged || e.points.length > 0) {
+      // Gained a real summary — clear the retry marker.
+      if (records[it.url]) {
+        delete records[it.url];
+        changed = true;
+      }
+      continue;
+    }
+    if (!has) continue;
+    const h = hashSummaryText(it.summary as string);
+    const rec = records[it.url];
+    if (!rec || rec.summaryHash !== h) records[it.url] = { n: 1, summaryHash: h };
+    else records[it.url] = { n: rec.n + 1, summaryHash: h };
+    changed = true;
+  }
+  if (changed) await writeCache(ctx, OVERSEAS_ENRICH_RETRY_KEY, records);
+}
 
 /**
  * Curated, verified item (2026-11-20): on 2026-11-16 the U.S. District Court
@@ -4623,6 +4867,19 @@ async function loadOverseas(
   if (!force) {
     const cached = await readCache<OverseasItem[]>(ctx, "overseas:all:v20", OVERSEAS_TTL_MS);
     if (cached) return { items: overseasHomepageItems(cached.data), asOf: cached.asOf };
+    // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
+    // note at the cache helpers — an expired cache answers at once with the
+    // old payload and refreshes behind it; a pending flag means a previous
+    // background reload never landed, so this read reloads synchronously.
+    const stale = await readCacheStale<OverseasItem[]>(ctx, "overseas:all:v20");
+    const pending = (await readSwrPending(ctx))["overseas:all:v20"] !== undefined;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+      if (await markSwrPending(ctx, "overseas:all:v20")) {
+        triggerSwrReload(ctx, "overseas:all:v20", () => loadOverseas(ctx, true));
+      }
+      return { items: overseasHomepageItems(stale.data), asOf: stale.asOf };
+    }
+    if (pending) await clearSwrPending(ctx, "overseas:all:v20");
   }
   const raw: FeedItem[] = [];
   await Promise.all(
@@ -4720,6 +4977,8 @@ async function loadOverseas(
   ).filter((it): it is FeedItem => it !== null);
 
   const store = (await readCacheStale<Record<string, OverseasEnrichEntry>>(ctx, "overseas:enrich:v2"))?.data ?? {};
+  const retryRecords =
+    (await readCacheStale<Record<string, { n: number; summaryHash: number }>>(ctx, OVERSEAS_ENRICH_RETRY_KEY))?.data ?? {};
 
   // Items whose RSS entry carried no summary get one more grounded chance:
   // the article page's own meta description (the accessible original). If
@@ -4735,19 +4994,23 @@ async function loadOverseas(
   // "Fresh" = never enriched, OR enriched before but its Chinese summary is
   // still missing even though the item HAS genuine summary text to work
   // from (e.g. the 2026-11-21 08:02 run, where inference timed out once).
-  // Those are retried below in small batches. Title-only items are not
-  // retried for a summary that cannot exist — they keep the 仅有标题 label.
+  // Those are retried below in small batches — but at most
+  // OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES times for the same source summary
+  // (2026-12-04 refresh-speed round), then left alone. Title-only items
+  // are not retried for a summary that cannot exist — they keep the 仅有标题 label.
   const fresh = resolved.filter((it) => {
     const e = store[it.url];
     if (!e) return true;
     const has = !!(it.summary && it.summary.trim());
-    return has && e.keep && (!e.whatChanged || e.points.length === 0);
+    if (!has || !e.keep || (e.whatChanged && e.points.length > 0)) return false;
+    return overseasEmptySummaryRetriesLeft(retryRecords[it.url], hashSummaryText(it.summary as string)) > 0;
   });
 
   let overseasEnrichErrorRecorded = false;
   const recordOverseasEnrichError = async (e: unknown) => {
     if (overseasEnrichErrorRecorded) return;
     overseasEnrichErrorRecorded = true;
+    return withMetaStatusLock(async (): Promise<void> => {
     try {
       const db = ctx.db;
       const rows = await db.select().from(schema.cacheSnapshots).where(eq(schema.cacheSnapshots.key, "meta:status")).limit(1);
@@ -4775,6 +5038,7 @@ async function loadOverseas(
     } catch {
       // bookkeeping only — never break a load over it
     }
+    });
   };
   // Whether the loose (object-or-array) contract is still in use for this
   // run — see the learning column's note on the union-schema fallback.
@@ -4879,14 +5143,19 @@ async function loadOverseas(
   // Batches of 3, run sequentially: the 08:02 timeout came from larger
   // parallel batches; small sequential batches are slower but finish.
   // Since 2026-11-23 they are also paced with a pause between batches —
-  // see the pacing note at completeEnrichment. Out of budget: stop
-  // starting batches; the rest stay fresh for the next run.
+  // since the 2026-12-04 refresh-speed round the pause is the shared
+  // cross-column slot (see the pacing note at completeEnrichment). Out of
+  // budget: stop starting batches; the rest stay fresh for the next run.
   const batches: FeedItem[][] = [];
   for (let s = 0; s < fresh.length; s += 3) batches.push(fresh.slice(s, s + 3));
   for (const [bi, b] of batches.entries()) {
     if (!budgetCanStartBatch(budget)) break;
-    if (bi > 0) await sleepMs(ENRICH_BATCH_GAP_MS);
-    await enrichBatch(b, bi * 3);
+    await runEnrichBatchSerialized(() => enrichBatch(b, bi * 3));
+    // Count this run's still-empty retries (2026-12-04 refresh-speed
+    // round): a batch item whose stored entry still has no Chinese summary
+    // burns one of its OVERSEAS_EMPTY_SUMMARY_MAX_RETRIES attempts; an item
+    // that finally gained one has its retry marker cleared.
+    await noteOverseasEmptySummaryRetries(ctx, store, b, retryRecords);
   }
 
   const items: OverseasItem[] = [];
@@ -5024,7 +5293,7 @@ interface WorldItem extends FeedItem {
   scope: WorldScope;
 }
 
-const WORLD_TTL_MS = 60 * 60 * 1000;
+const WORLD_TTL_MS = CACHE_TTL_MS;
 
 const WORLD_DAILY_QUERIES: Array<{ topic: string; q: string }> = [
   // 2026-11-27 国际化配比轮：Bing 查询只剩两路。网络安全改英文查询
@@ -5340,26 +5609,46 @@ export function isWorldShoppingFiller(it: { title: string; summary: string | nul
 }
 
 async function loadMyWorld(ctx: Ctx, force: boolean): Promise<{ daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[]; asOf: string }> {
+  // Read-time scoping/quota, shared by the fresh and the stale-while-
+  // revalidate paths below so an old payload is corrected the same way.
+  // 缓存 key 不 bump（仍为 world:all:v3）：旧缓存的条目在读回时现算
+  // scope、过国内门槛、按配比截取，下一轮刷新（TTL 约 5 小时）再用
+  // 新源重建池子；旧缓存挡不住新配比。
+  const scopeCached = (data: { daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }) => {
+    const scoped = (list: WorldItem[]) => list.map(withWorldScope);
+    return {
+      daily: applyWorldQuota(
+        scoped(data.daily).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
+        5,
+        WORLD_MAX_DOMESTIC_DAILY,
+      ),
+      weekly: scoped(data.weekly),
+      all: applyWorldQuota(
+        scoped(data.all).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
+        40,
+        WORLD_MAX_DOMESTIC_ALL,
+      ),
+    };
+  };
   if (!force) {
     const cached = await readCache<{ daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }>(ctx, "world:all:v3", WORLD_TTL_MS);
     if (cached) {
-      // 缓存 key 不 bump（仍为 world:all:v3）：旧缓存的条目在读回时现算
-      // scope、过国内门槛、按配比截取，下一轮刷新（TTL 60 分钟）再用
-      // 新源重建池子；旧缓存挡不住新配比。
-      const scoped = (list: WorldItem[]) => list.map(withWorldScope);
-      const daily = applyWorldQuota(
-        scoped(cached.data.daily).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
-        5,
-        WORLD_MAX_DOMESTIC_DAILY,
-      );
-      const weekly = scoped(cached.data.weekly);
-      const all = applyWorldQuota(
-        scoped(cached.data.all).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
-        40,
-        WORLD_MAX_DOMESTIC_ALL,
-      );
-      return { daily, weekly, all, asOf: cached.asOf };
+      return { ...scopeCached(cached.data), asOf: cached.asOf };
     }
+    // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
+    // note at the cache helpers — an expired cache answers at once with the
+    // old payload (scoped/quota-corrected as above) and refreshes behind
+    // it; a pending flag means a previous background reload never landed,
+    // so this read reloads synchronously.
+    const stale = await readCacheStale<{ daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }>(ctx, "world:all:v3");
+    const pending = (await readSwrPending(ctx))["world:all:v3"] !== undefined;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+      if (await markSwrPending(ctx, "world:all:v3")) {
+        triggerSwrReload(ctx, "world:all:v3", () => loadMyWorld(ctx, true));
+      }
+      return { ...scopeCached(stale.data), asOf: stale.asOf };
+    }
+    if (pending) await clearSwrPending(ctx, "world:all:v3");
   }
   const pool: WorldItem[] = [];
   const pushDedup = (items: FeedItem[], topic: string, weekly: boolean) => {
@@ -7543,7 +7832,7 @@ function normalizeLearning(it: LearningItem): z.infer<typeof learningItemSchema>
 interface HotItem { rank: number; title: string; url: string; heat: string | null }
 interface HotSourceData { id: string; label: string; items: HotItem[] }
 
-const HOT_TTL_MS = 45 * 60 * 1000;
+const HOT_TTL_MS = CACHE_TTL_MS;
 
 async function fetchJson(url: string, headers?: Record<string, string>): Promise<unknown> {
   const res = await fetch(url, { headers: { "User-Agent": UA, ...(headers ?? {}) } });
@@ -7555,6 +7844,19 @@ async function loadHotLists(ctx: Ctx, force: boolean): Promise<{ sources: HotSou
   if (!force) {
     const cached = await readCache<HotSourceData[]>(ctx, "hot:all:v1", HOT_TTL_MS);
     if (cached) return { sources: cached.data, asOf: cached.asOf };
+    // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
+    // note at the cache helpers — an expired cache answers at once with the
+    // old payload and refreshes behind it; a pending flag means a previous
+    // background reload never landed, so this read reloads synchronously.
+    const stale = await readCacheStale<HotSourceData[]>(ctx, "hot:all:v1");
+    const pending = (await readSwrPending(ctx))["hot:all:v1"] !== undefined;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+      if (await markSwrPending(ctx, "hot:all:v1")) {
+        triggerSwrReload(ctx, "hot:all:v1", () => loadHotLists(ctx, true));
+      }
+      return { sources: stale.data, asOf: stale.asOf };
+    }
+    if (pending) await clearSwrPending(ctx, "hot:all:v1");
   }
   const sources: HotSourceData[] = [];
   const jobs: Array<Promise<HotSourceData | null>> = [
@@ -8488,8 +8790,14 @@ export const Actions = {
         }),
       ),
     }),
-    async handler(ctx, args) {
-      const [ov, le] = await Promise.all([loadOverseas(ctx, args.force), loadLearning(ctx, args.force)]);
+    async handler(ctx, _args) {
+      // The digest is a READ, not a refresh: it reuses exactly the cached
+      // payloads getOverseas / getLearning serve (2026-12-04 refresh-speed
+      // round) instead of re-running both columns' fetch+enrich on every
+      // homepage open. _args.force is intentionally ignored here — a manual
+      // refresh goes through refreshAll, and with SWR a stale read answers
+      // from the old payload while the reload runs behind it.
+      const [ov, le] = await Promise.all([loadOverseas(ctx, false), loadLearning(ctx, false)]);
       type DigestItem = {
         title: string; url: string; source: string; publishedAt: string | null;
         deadline: string | null; effectiveWhen: string | null; relevance: string;
@@ -8568,7 +8876,7 @@ export const Actions = {
         const tb = b.publishedAt ? new Date(b.publishedAt).getTime() : 0;
         return tb - ta;
       });
-      return { items: deduped.slice(0, 5), asOf: new Date().toISOString() };
+      return { items: deduped.slice(0, 5), asOf: ov.asOf > le.asOf ? ov.asOf : le.asOf };
     },
   }),
 
@@ -8622,14 +8930,22 @@ export const Actions = {
         // Learning first: its model enrichment is the slowest, most
         // deadline-sensitive step, so it must not queue behind nine sequential
         // category fetches (that ordering is what starved it of inference time).
-        runColumns.learning = (await runColumn(() => loadLearning(ctx, true, budget))) ? "ok" : "failed";
-        // The other two model-enriched columns also run one after another,
-        // never in parallel with each other (2026-11-23 pacing — see
-        // completeEnrichment); 我关注的世界 and the hot lists make no model
-        // calls and still load together. Every column keeps writing its own
-        // cache the moment it finishes.
-        runColumns.jiangxi = (await runColumn(() => loadJiangxi(ctx, true, budget))) ? "ok" : "failed";
-        runColumns.overseas = (await runColumn(() => loadOverseas(ctx, true, budget))) ? "ok" : "failed";
+        // The three enriched columns' FETCH phases run in parallel now
+        // (2026-12-04 refresh-speed round): their RSS/Bing fetches overlap
+        // instead of queuing. Their MODEL batches stay serial under the
+        // shared runEnrichBatchSerialized slot (5s gap, 15/min cap — see
+        // the pacing note at completeEnrichment), and they share one run
+        // budget, so a slow column still cannot starve the others' batch
+        // starts. Every column keeps writing its own cache the moment it
+        // finishes.
+        const [learningOk, jiangxiOk, overseasOk] = await Promise.all([
+          runColumn(() => loadLearning(ctx, true, budget)),
+          runColumn(() => loadJiangxi(ctx, true, budget)),
+          runColumn(() => loadOverseas(ctx, true, budget)),
+        ]);
+        runColumns.learning = learningOk ? "ok" : "failed";
+        runColumns.jiangxi = jiangxiOk ? "ok" : "failed";
+        runColumns.overseas = overseasOk ? "ok" : "failed";
         await runColumn(() => Promise.all([loadMyWorld(ctx, true), loadHotLists(ctx, true)]));
         await runColumn(() => Promise.all(CATEGORIES.map((cat) => loadCategory(ctx, cat.id, true))));
         const db = ctx.db;
