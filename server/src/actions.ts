@@ -676,20 +676,47 @@ async function writeCache(ctx: Ctx, key: string, data: unknown): Promise<string>
 //    The background reload below is therefore best-effort only.
 //  - The pending flag (swr:pending:v1, cache key -> timestamp) is the
 //    reliable half: a later read that still finds a stale cache AND a
-//    pending flag performs the reload synchronously instead of serving
-//    stale again. At most one read per staleness episode pays the reload,
+//    pending flag OLDER than SWR_PENDING_GRACE_MS performs the reload
+//    synchronously instead of serving stale again. A flag younger than
+//    the grace window means a reload was just triggered — by a
+//    concurrent duplicate read of the same key inside one page load
+//    (getDailyDigest reads overseas/learning while the columns read
+//    them too), or by a load a minute or two earlier — so the read
+//    serves the old payload again instead of paying a second full
+//    reload. At most one read per staleness episode pays the reload,
 //    and a frozen background reload is never silently lost.
 //  - An in-process Set dedupes concurrent background reloads of the same
 //    key inside one warm instance.
 const SWR_PENDING_KEY = "swr:pending:v1";
 const swrInflight = new Set<string>();
 
-/** Pure read decision, unit-tested: fresh wins; stale without a pending flag serves the old payload; anything else reloads synchronously. */
+// A pending flag younger than this means a reload was triggered moments
+// ago — by a concurrent duplicate read of the same key inside one page
+// load, or by a load a minute or two earlier — and the background reload
+// behind it cannot have finished yet, so a second read must NOT pay a
+// full synchronous reload for it. Only a flag older than this window
+// means the background reload is certainly dead. 5 minutes is far longer
+// than any single-column reload (~15–60s) and far shorter than a return
+// visit, so the 2026-12-05 morning symptom — three loads 1–2 minutes
+// apart all flashing placeholders — cannot recur, while a genuinely
+// stuck episode still heals on the next read.
+export const SWR_PENDING_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * Pure read decision, unit-tested: fresh wins; stale without a pending
+ * flag serves the old payload; stale with a RECENT pending flag serves
+ * it too (a reload was just triggered); only a stale payload with an
+ * OLD pending flag reloads synchronously.
+ */
 export type SwrReadDecision = "fresh" | "serve-stale" | "reload-sync";
-export function decideStaleRead(args: { hasFresh: boolean; hasStale: boolean; pending: boolean }): SwrReadDecision {
+export function decideStaleRead(args: { hasFresh: boolean; hasStale: boolean; pendingAt: string | null }): SwrReadDecision {
   if (args.hasFresh) return "fresh";
   if (!args.hasStale) return "reload-sync";
-  return args.pending ? "reload-sync" : "serve-stale";
+  if (!args.pendingAt) return "serve-stale";
+  const ageMs = Date.now() - new Date(args.pendingAt).getTime();
+  // Unparseable timestamp or clock skew: never stall the open over it.
+  if (Number.isNaN(ageMs) || ageMs < 0) return "serve-stale";
+  return ageMs < SWR_PENDING_GRACE_MS ? "serve-stale" : "reload-sync";
 }
 
 async function readSwrPending(ctx: Ctx): Promise<Record<string, string>> {
@@ -2381,21 +2408,22 @@ async function loadLearning(
     // Stale-while-revalidate (2026-12-04 refresh-speed round): an expired
     // cache still answers at once with the old payload and refreshes behind
     // it (see the SWR note at the cache helpers); only when a previous
-    // background reload never landed (pending flag) does this read pay the
-    // synchronous reload. A payload failing the guard above is never served stale.
+    // background reload never landed (pending flag older than the grace
+    // window) does this read pay the synchronous reload. A payload failing
+    // the guard above is never served stale.
     const stale = await readCacheStale<LearningItem[]>(ctx, "learning:all:v3");
-    const pending = (await readSwrPending(ctx))["learning:all:v3"] !== undefined;
+    const pendingAt = (await readSwrPending(ctx))["learning:all:v3"] ?? null;
     if (
       stale &&
       guardOk(stale.data) &&
-      decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale"
+      decideStaleRead({ hasFresh: false, hasStale: true, pendingAt }) === "serve-stale"
     ) {
       if (await markSwrPending(ctx, "learning:all:v3")) {
         triggerSwrReload(ctx, "learning:all:v3", () => loadLearning(ctx, true));
       }
       return { items: stale.data, asOf: stale.asOf };
     }
-    if (pending) await clearSwrPending(ctx, "learning:all:v3");
+    if (pendingAt) await clearSwrPending(ctx, "learning:all:v3");
   }
 
   // 1) Fetch all sources in parallel; a failing source just contributes nothing.
@@ -3286,17 +3314,18 @@ async function loadJiangxi(
     if (cached) return { items: cached.data, asOf: cached.asOf };
     // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
     // note at the cache helpers — an expired cache answers at once with the
-    // old payload and refreshes behind it; a pending flag means a previous
-    // background reload never landed, so this read reloads synchronously.
+    // old payload and refreshes behind it; a pending flag older than the
+    // grace window means a previous background reload never landed, so
+    // this read reloads synchronously.
     const stale = await readCacheStale<JiangxiItem[]>(ctx, "jiangxi:all:v5");
-    const pending = (await readSwrPending(ctx))["jiangxi:all:v5"] !== undefined;
-    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+    const pendingAt = (await readSwrPending(ctx))["jiangxi:all:v5"] ?? null;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pendingAt }) === "serve-stale") {
       if (await markSwrPending(ctx, "jiangxi:all:v5")) {
         triggerSwrReload(ctx, "jiangxi:all:v5", () => loadJiangxi(ctx, true));
       }
       return { items: stale.data, asOf: stale.asOf };
     }
-    if (pending) await clearSwrPending(ctx, "jiangxi:all:v5");
+    if (pendingAt) await clearSwrPending(ctx, "jiangxi:all:v5");
   }
   const raw: FeedItem[] = [];
   let fetchOk = false;
@@ -4869,17 +4898,18 @@ async function loadOverseas(
     if (cached) return { items: overseasHomepageItems(cached.data), asOf: cached.asOf };
     // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
     // note at the cache helpers — an expired cache answers at once with the
-    // old payload and refreshes behind it; a pending flag means a previous
-    // background reload never landed, so this read reloads synchronously.
+    // old payload and refreshes behind it; a pending flag older than the
+    // grace window means a previous background reload never landed, so
+    // this read reloads synchronously.
     const stale = await readCacheStale<OverseasItem[]>(ctx, "overseas:all:v20");
-    const pending = (await readSwrPending(ctx))["overseas:all:v20"] !== undefined;
-    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+    const pendingAt = (await readSwrPending(ctx))["overseas:all:v20"] ?? null;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pendingAt }) === "serve-stale") {
       if (await markSwrPending(ctx, "overseas:all:v20")) {
         triggerSwrReload(ctx, "overseas:all:v20", () => loadOverseas(ctx, true));
       }
       return { items: overseasHomepageItems(stale.data), asOf: stale.asOf };
     }
-    if (pending) await clearSwrPending(ctx, "overseas:all:v20");
+    if (pendingAt) await clearSwrPending(ctx, "overseas:all:v20");
   }
   const raw: FeedItem[] = [];
   await Promise.all(
@@ -5638,17 +5668,17 @@ async function loadMyWorld(ctx: Ctx, force: boolean): Promise<{ daily: WorldItem
     // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
     // note at the cache helpers — an expired cache answers at once with the
     // old payload (scoped/quota-corrected as above) and refreshes behind
-    // it; a pending flag means a previous background reload never landed,
-    // so this read reloads synchronously.
+    // it; a pending flag older than the grace window means a previous
+    // background reload never landed, so this read reloads synchronously.
     const stale = await readCacheStale<{ daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }>(ctx, "world:all:v3");
-    const pending = (await readSwrPending(ctx))["world:all:v3"] !== undefined;
-    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+    const pendingAt = (await readSwrPending(ctx))["world:all:v3"] ?? null;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pendingAt }) === "serve-stale") {
       if (await markSwrPending(ctx, "world:all:v3")) {
         triggerSwrReload(ctx, "world:all:v3", () => loadMyWorld(ctx, true));
       }
       return { ...scopeCached(stale.data), asOf: stale.asOf };
     }
-    if (pending) await clearSwrPending(ctx, "world:all:v3");
+    if (pendingAt) await clearSwrPending(ctx, "world:all:v3");
   }
   const pool: WorldItem[] = [];
   const pushDedup = (items: FeedItem[], topic: string, weekly: boolean) => {
@@ -7846,17 +7876,18 @@ async function loadHotLists(ctx: Ctx, force: boolean): Promise<{ sources: HotSou
     if (cached) return { sources: cached.data, asOf: cached.asOf };
     // Stale-while-revalidate (2026-12-04 refresh-speed round): see the SWR
     // note at the cache helpers — an expired cache answers at once with the
-    // old payload and refreshes behind it; a pending flag means a previous
-    // background reload never landed, so this read reloads synchronously.
+    // old payload and refreshes behind it; a pending flag older than the
+    // grace window means a previous background reload never landed, so
+    // this read reloads synchronously.
     const stale = await readCacheStale<HotSourceData[]>(ctx, "hot:all:v1");
-    const pending = (await readSwrPending(ctx))["hot:all:v1"] !== undefined;
-    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pending }) === "serve-stale") {
+    const pendingAt = (await readSwrPending(ctx))["hot:all:v1"] ?? null;
+    if (stale && decideStaleRead({ hasFresh: false, hasStale: true, pendingAt }) === "serve-stale") {
       if (await markSwrPending(ctx, "hot:all:v1")) {
         triggerSwrReload(ctx, "hot:all:v1", () => loadHotLists(ctx, true));
       }
       return { sources: stale.data, asOf: stale.asOf };
     }
-    if (pending) await clearSwrPending(ctx, "hot:all:v1");
+    if (pendingAt) await clearSwrPending(ctx, "hot:all:v1");
   }
   const sources: HotSourceData[] = [];
   const jobs: Array<Promise<HotSourceData | null>> = [
@@ -8434,6 +8465,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const loaded = await loadLearning(ctx, args.force);
+      // A completed forced load retires the SWR pending flag (2026-12-05
+      // first-paint fix; see the SWR note and refreshAll): the flag is
+      // only meaningful while the cache is stale.
+      if (args.force) await clearSwrPending(ctx, "learning:all:v3");
       const todayStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
       // The strict 只留能参加的 filter applies to the FULL list on every
       // response (2026-11-22), not only at ingest: a cached payload written
@@ -8629,6 +8664,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const loaded = await loadJiangxi(ctx, args.force);
+      // A completed forced load retires the SWR pending flag (2026-12-05
+      // first-paint fix; see the SWR note and refreshAll): the flag is
+      // only meaningful while the cache is stale.
+      if (args.force) await clearSwrPending(ctx, "jiangxi:all:v5");
       const asOf = loaded.asOf;
       // Read-time application of two rules, so a payload cached before
       // a rule existed is corrected on every response too:
@@ -8686,6 +8725,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const { items, asOf } = await loadOverseas(ctx, args.force);
+      // A completed forced load retires the SWR pending flag (2026-12-05
+      // first-paint fix; see the SWR note and refreshAll): the flag is
+      // only meaningful while the cache is stale.
+      if (args.force) await clearSwrPending(ctx, "overseas:all:v20");
       // Read-time project merge (user rule, 2026-11-22): even a payload
       // cached before the merge rule existed collapses the NIC Winter
       // Internship project's retellings to the single NDTV
@@ -8731,6 +8774,10 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const r = await loadMyWorld(ctx, args.force);
+      // A completed forced load retires the SWR pending flag (2026-12-05
+      // first-paint fix; see the SWR note and refreshAll): the flag is
+      // only meaningful while the cache is stale.
+      if (args.force) await clearSwrPending(ctx, "world:all:v3");
       // Read-time application of the local festival/traffic rule, so a
       // payload cached before the rule existed is filtered on every
       // response too (ingest applies the same rule to fresh pools).
@@ -8765,7 +8812,12 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
-      return await loadHotLists(ctx, args.force);
+      const sources = await loadHotLists(ctx, args.force);
+      // A completed forced load retires the SWR pending flag (2026-12-05
+      // first-paint fix; see the SWR note and refreshAll): the flag is
+      // only meaningful while the cache is stale.
+      if (args.force) await clearSwrPending(ctx, "hot:all:v1");
+      return sources;
     },
   }),
 
@@ -8946,7 +8998,22 @@ export const Actions = {
         runColumns.learning = learningOk ? "ok" : "failed";
         runColumns.jiangxi = jiangxiOk ? "ok" : "failed";
         runColumns.overseas = overseasOk ? "ok" : "failed";
-        await runColumn(() => Promise.all([loadMyWorld(ctx, true), loadHotLists(ctx, true)]));
+        const [worldOk, hotOk] = await Promise.all([
+          runColumn(() => loadMyWorld(ctx, true)),
+          runColumn(() => loadHotLists(ctx, true)),
+        ]);
+        // SWR pending flags (2026-12-05 first-paint fix): a forced reload
+        // that lands retires the flag for that key. Without this, a flag
+        // set by an expired read survives the scheduled refresh — the
+        // forced load never cleared it — and makes the first read of the
+        // NEXT staleness episode pay a full synchronous reload instead
+        // of serving the fresh payload. The flag is only meaningful
+        // while the cache is stale, so a landed reload always retires it.
+        if (learningOk) await clearSwrPending(ctx, "learning:all:v3");
+        if (jiangxiOk) await clearSwrPending(ctx, "jiangxi:all:v5");
+        if (overseasOk) await clearSwrPending(ctx, "overseas:all:v20");
+        if (worldOk) await clearSwrPending(ctx, "world:all:v3");
+        if (hotOk) await clearSwrPending(ctx, "hot:all:v1");
         await runColumn(() => Promise.all(CATEGORIES.map((cat) => loadCategory(ctx, cat.id, true))));
         const db = ctx.db;
         const subs = await db.select().from(schema.subscriptions);
