@@ -810,6 +810,26 @@ async function noteRefreshFailure(ctx: Ctx, source: string): Promise<void> {
   });
 }
 
+// Clears the last fetch-failure record, but ONLY when its source matches
+// the column that just loaded successfully — never another column's
+// failure, never one recorded later in the same round. Symmetric to
+// noteRefreshFailure: same meta:status lock, never throws. Call it only
+// from a loader's success landing, right after the main cache write —
+// never on a failure path (the overseas pinned-only write follows a
+// noteRefreshFailure in the same run and must not clear it).
+async function clearRefreshFailure(ctx: Ctx, source: string): Promise<void> {
+  return withMetaStatusLock(async (): Promise<void> => {
+    try {
+      const rows = await ctx.db.select().from(schema.cacheSnapshots).where(eq(schema.cacheSnapshots.key, "meta:status")).limit(1);
+      const prev = rows[0] ? (JSON.parse(rows[0].payload) as { lastFailureAt?: string | null; lastFailureSource?: string | null }) : {};
+      if (prev.lastFailureSource !== source) return;
+      await writeCache(ctx, "meta:status", { ...prev, lastFailureAt: null, lastFailureSource: null });
+    } catch {
+      // bookkeeping only — never break a load over it
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Source loaders
 // ---------------------------------------------------------------------------
@@ -1539,6 +1559,7 @@ async function loadCategory(ctx: Ctx, categoryId: string, force: boolean): Promi
     // resolveCategoryIngest). No category stores a news.google.com link.
     await resolveCategoryIngest(ctx, items);
     const asOf = await writeCache(ctx, key, items);
+    await clearRefreshFailure(ctx, `分类:${cat.id}`);
     return { items, asOf };
   } catch {
     await noteRefreshFailure(ctx, `分类:${cat.id}`);
@@ -1565,6 +1586,7 @@ async function loadFeedItems(
     const items = parseFeed(xml, name, 20).map((it) => ({ ...it, source: name }));
     if (items.length === 0) throw new Error("empty feed");
     await writeCache(ctx, key, items);
+    await clearRefreshFailure(ctx, `订阅:${feedKey}`);
     return { items, error: null };
   } catch {
     await noteRefreshFailure(ctx, `订阅:${feedKey}`);
@@ -2850,6 +2872,7 @@ async function loadLearning(
   // settles it.
   await writeCache(ctx, "learning:enrich:v2", boundedEnrichStore(enrichStore, candidates.map((c) => c.url)));
   const asOf = await writeCache(ctx, "learning:all:v3", items);
+  await clearRefreshFailure(ctx, "学习");
   return { items, asOf };
 }
 
@@ -3404,6 +3427,7 @@ async function loadJiangxi(
       // of the official-only rule — not a refresh failure — so cache
       // the empty list and let the UI show 「暂无新的官方公告」.
       const asOf = await writeCache(ctx, "jiangxi:all:v5", [] as JiangxiItem[]);
+      await clearRefreshFailure(ctx, "江西专升本");
       return { items: [], asOf };
     }
     await noteRefreshFailure(ctx, "江西专升本");
@@ -3552,6 +3576,7 @@ async function loadJiangxi(
 
   await writeCache(ctx, "jiangxi:enrich:v1", boundedEnrichStore(store, deduped.map((d) => d.url)));
   const asOf = await writeCache(ctx, "jiangxi:all:v5", fixedItems);
+  await clearRefreshFailure(ctx, "江西专升本");
   return { items: fixedItems, asOf };
 }
 
@@ -5329,6 +5354,7 @@ async function loadOverseas(
 
   await writeCache(ctx, "overseas:enrich:v2", boundedEnrichStore(store, resolved.map((d) => d.url)));
   const asOf = await writeCache(ctx, "overseas:all:v20", all);
+  await clearRefreshFailure(ctx, "海外");
   return { items: all, asOf };
 }
 
@@ -5824,6 +5850,7 @@ async function loadMyWorld(ctx: Ctx, force: boolean): Promise<{ daily: WorldItem
     return { daily: [], weekly: [], all: [], asOf: new Date().toISOString() };
   }
   const asOf = await writeCache(ctx, "world:all:v3", { daily, weekly, all });
+  await clearRefreshFailure(ctx, "我关注的世界");
   return { daily, weekly, all, asOf };
 }
 

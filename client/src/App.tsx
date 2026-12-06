@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { useLastGoodQuery } from "./lastGood";
 
 
 type NewsItem = ApiResponse<typeof api, "getCategoryNews">["items"][number];
@@ -47,7 +48,7 @@ function NewBadge() {
 
 /** Shared dismissed-items query, as a Set of keys for render-time filtering. */
 function useDismissedKeys(): Set<string> {
-  const q = useQuery({ queryKey: ["dismissed"], queryFn: () => api.getDismissed({}) });
+  const q = useLastGoodQuery("dismissed", () => api.getDismissed({}));
   return useMemo(() => new Set((q.data?.items ?? []).map((it) => it.itemKey)), [q.data]);
 }
 
@@ -697,7 +698,7 @@ function ItTopicNote() {
 
 function LearningSection({ onGoLearning }: { onGoLearning: () => void }) {
   const queryClient = useQueryClient();
-  const learning = useQuery({ queryKey: ["learning"], queryFn: () => api.getLearning({ force: false }) });
+  const learning = useLastGoodQuery("learning", () => api.getLearning({ force: false }));
   const refresh = useMutation({
     mutationFn: async () => await api.getLearning({ force: true }),
     onSuccess: (data) => {
@@ -802,7 +803,7 @@ function LearningSection({ onGoLearning }: { onGoLearning: () => void }) {
 
 function LearningView() {
   const queryClient = useQueryClient();
-  const learning = useQuery({ queryKey: ["learning"], queryFn: () => api.getLearning({ force: false }) });
+  const learning = useLastGoodQuery("learning", () => api.getLearning({ force: false }));
   const refresh = useMutation({
     mutationFn: async () => await api.getLearning({ force: true }),
     onSuccess: (data) => {
@@ -963,7 +964,7 @@ function FitnessCard({ item }: { item: FitnessItem }) {
 function FitnessBrowser() {
   const [group, setGroup] = useState("全部");
   const [tanOnly, setTanOnly] = useState(false);
-  const q = useQuery({ queryKey: ["fitness"], queryFn: () => api.getFitness({}) });
+  const q = useLastGoodQuery("fitness", () => api.getFitness({}));
   const all = q.data?.items ?? [];
   const tanCount = all.filter((it) => it.tanChengyi).length;
   const base = tanOnly ? all.filter((it) => it.tanChengyi) : all;
@@ -1138,7 +1139,7 @@ function JiangxiRow({ item }: { item: JiangxiItem }) {
 
 function JiangxiSection() {
   const queryClient = useQueryClient();
-  const q = useQuery({ queryKey: ["jiangxi"], queryFn: () => api.getJiangxi({ force: false }) });
+  const q = useLastGoodQuery("jiangxi", () => api.getJiangxi({ force: false }));
   const refresh = useMutation({
     mutationFn: async () => await api.getJiangxi({ force: true }),
     onSuccess: (data) => {
@@ -1428,7 +1429,7 @@ function OverseasCategorySection({ category }: { category: "study" | "work_visa"
   const [stage, setStage] = useState<string>("全部阶段");
   const [showBachelorOnly, setShowBachelorOnly] = useState(false);
   const queryClient = useQueryClient();
-  const q = useQuery({ queryKey: ["overseas"], queryFn: () => api.getOverseas({ force: false }) });
+  const q = useLastGoodQuery("overseas", () => api.getOverseas({ force: false }));
   const refresh = useMutation({
     mutationFn: async () => await api.getOverseas({ force: true }),
     onSuccess: (data) => {
@@ -1556,7 +1557,7 @@ function OverseasCategorySection({ category }: { category: "study" | "work_visa"
 }
 
 function RecentApplicableSection() {
-  const q = useQuery({ queryKey: ["digest"], queryFn: () => api.getDailyDigest({ force: false }) });
+  const q = useLastGoodQuery("digest", () => api.getDailyDigest({ force: false }));
   const dismissedKeys = useDismissedKeys();
   const lastSeenAt = useContext(LastSeenContext);
   const items: DigestItem[] = (q.data?.items ?? []).filter((it) => !dismissedKeys.has(itemKeyFor(it)));
@@ -1661,7 +1662,7 @@ function WorldSection() {
   const [topic, setTopic] = useState<string>("今日精选");
   const [weeklyAll, setWeeklyAll] = useState(false);
   const queryClient = useQueryClient();
-  const q = useQuery({ queryKey: ["world"], queryFn: () => api.getMyWorld({ force: false }) });
+  const q = useLastGoodQuery("world", () => api.getMyWorld({ force: false }));
   const refresh = useMutation({
     mutationFn: async () => await api.getMyWorld({ force: true }),
     onSuccess: (data) => {
@@ -2051,7 +2052,7 @@ function FeedsView() {
 function DismissedSection() {
   const [open, setOpen] = useState(false);
   const queryClient = useQueryClient();
-  const q = useQuery({ queryKey: ["dismissed"], queryFn: () => api.getDismissed({}) });
+  const q = useLastGoodQuery("dismissed", () => api.getDismissed({}));
   const items = q.data?.items ?? [];
   const restore = useMutation({
     mutationFn: async (itemKey: string) => await api.restoreDismissed({ itemKey }),
@@ -2215,7 +2216,7 @@ export function App() {
       // Leave it dismissed; the entry stays under 已忽略.
     }
   }
-  const status = useQuery({ queryKey: ["status"], queryFn: () => api.getStatus({}) });
+  const status = useLastGoodQuery("status", () => api.getStatus({}));
   const refreshAll = useMutation({
     mutationFn: async () => await api.refreshAll({ source: "manual" }),
     onSuccess: () => {
