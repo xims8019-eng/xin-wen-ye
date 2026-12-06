@@ -4141,6 +4141,16 @@ const CURATED_VISA_URLS = new Set(CURATED_VISA_ITEMS.map((it) => it.url));
 const PINNED_VISA_BLOCKED_HOSTS = ["dayonekorea.com", "gistreel.com"];
 
 const PINNED_VISA_KEY = "overseas:visa:pinned:v11";
+/**
+ * The single representative of the UK student-visa funds (maintenance)
+ * rise effective 2026-11-30 in the fixed visa zone (user decision,
+ * 2026-12-06): the standardmedia.co.ke item is the pin; every other
+ * retelling of the same rise (notably Workpermit.com) is unpinned on
+ * read and dropped from the pinned store on the next refresh. The
+ * representative is exempt from the dedup rule by exact URL.
+ */
+const UK_STUDENT_VISA_FUNDS_REPRESENTATIVE_URL =
+  "https://www.standardmedia.co.ke/national/article/2001560596/uk-tightens-student-visa-rules-as-costs-rise-for-applicants";
 /** Non-curated pinned visa items expire this long after their publish date. */
 const PINNED_VISA_MAX_AGE_MS = 365 * 24 * 3600 * 1000;
 
@@ -4550,6 +4560,12 @@ async function mergePinnedVisaItems(ctx: Ctx, discovered: OverseasItem[]): Promi
       isSgWorkPassEventText(text)
     )
       return false;
+    // UK student-visa funds rise, effective 2026-11-30 (user decision,
+    // 2026-12-06): carried once by the standardmedia.co.ke item, so any
+    // other retelling (e.g. Workpermit.com) is dropped from the pinned
+    // store on the next refresh. The representative itself is exempt by URL.
+    if (isUkStudentVisaFundsEventText(text) && it.url !== UK_STUDENT_VISA_FUNDS_REPRESENTATIVE_URL)
+      return false;
     if (!it.publishedAt) return true;
     return now - new Date(it.publishedAt).getTime() < PINNED_VISA_MAX_AGE_MS;
   });
@@ -4741,6 +4757,29 @@ function isSgWorkPassEventText(text: string): boolean {
   const pass = /(EP\b|就业准证|employment pass|S\s*准证|S Pass)/i.test(text);
   const rise = /(门槛|上调|提高|调高|薪资|salary|threshold|6,?000|3,?600)/i.test(text);
   return sg && pass && rise;
+}
+
+/**
+ * True when text retells the UK student-visa funds (maintenance) rise
+ * effective 2026-11-30, carried once by the standardmedia.co.ke item
+ * (UK_STUDENT_VISA_FUNDS_REPRESENTATIVE_URL). The Workpermit.com
+ * retelling ("UK Student Visa Funds Rise on 30 November", 2026-11-30)
+ * is the same event and must not pin alongside it — one event, one pin
+ * (user decision, 2026-12-06). The 2026-11-30 date anchor is what keeps
+ * this matcher off other UK student-visa stories: the YEN graduate-visa
+ * requirements piece (effective 2027-01, no funds rise), the UK
+ * student-visa refusals story (no funds rise) and the NZ items that
+ * mention NZ$5,000 funds (no UK signal) all fail it. The Punch and
+ * Business Today retellings of the same rise carry no 2026-11-30 date in
+ * their text, so they do not match here — they stay unpinned through the
+ * w-round rule instead (kind=policy with no dated effective change).
+ */
+export function isUkStudentVisaFundsEventText(text: string): boolean {
+  if (!/(英国|\bUK\b|United Kingdom)/i.test(text)) return false;
+  if (!/(student visa|学生签证)/i.test(text)) return false;
+  if (!/(funds|financial requirements?|maintenance|生活费|资金要求|财务要求)/i.test(text)) return false;
+  if (!/(rise|increase|tighten|上调|提高|收紧)/i.test(text)) return false;
+  return /(2026年11月30日|2026-11-30|30\s*November(?:\s+2026)?|November\s+30(?:,?\s+2026)?|11月30日)/i.test(text);
 }
 
 /** The UK student-visa funds item aimed at African applicants — irrelevant to a Chinese 专科 student. */
@@ -7721,7 +7760,7 @@ function overseasRelevance(it: OverseasItem): string {
     : "来源未写清适用人群，点开看原文再判断和你的关系。";
 }
 
-function normalizeOverseas(raw: OverseasItem): z.infer<typeof overseasItemSchema> {
+export function normalizeOverseas(raw: OverseasItem): z.infer<typeof overseasItemSchema> {
   const it = correctOverseasItem(raw);
   const category: OverseasCategory = it.category ?? (it.visa || it.isImmigration ? "work_visa" : "study");
   const kind: "news" | "job" | "policy" = it.kind ?? (it.visa || it.isImmigration ? "policy" : "news");
@@ -7786,7 +7825,16 @@ function normalizeOverseas(raw: OverseasItem): z.infer<typeof overseasItemSchema
         decisionDateLabel: it.decisionDateLabel ?? null,
         effectiveParts: it.effectiveParts ?? null,
         effectiveWhen: it.effectiveWhen ?? null,
-      }),
+      }) &&
+      // One event, one pin (user decision, 2026-12-06): the UK student-
+      // visa funds rise effective 2026-11-30 is carried once, by the
+      // standardmedia.co.ke item; any other item retelling the same rise
+      // (e.g. Workpermit.com) is corrected to unpinned on every read.
+      // The representative itself is exempt by exact URL.
+      !(
+        isUkStudentVisaFundsEventText(`${it.title} ${it.whatChanged ?? ""} ${it.points.join(" ")}`) &&
+        it.url !== UK_STUDENT_VISA_FUNDS_REPRESENTATIVE_URL
+      ),
     category,
     stage: it.stage ?? (kind === "policy" ? "general" : category === "study" ? "diploma" : "general"),
     kind,
