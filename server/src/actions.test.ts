@@ -8,7 +8,7 @@
 // Run: bun test server/src/actions.test.ts
 
 import { describe, expect, test } from "bun:test";
-import { isUkStudentVisaFundsEventText, normalizeOverseas } from "./actions.js";
+import { isLearningNotActionable, isUkStudentVisaFundsEventText, normalizeOverseas } from "./actions.js";
 
 type ItemInput = {
   title: string;
@@ -213,5 +213,302 @@ describe("normalizeOverseas pin correction for the funds rise", () => {
         "https://www.moj.go.jp/isa/10_00258.html",
       ].sort(),
     );
+  });
+});
+
+// Tests for the Exam Prep Karo / "free coaching portal" rule (2026-12-07):
+// the Rediff item "Exam Prep Karo: Free Coaching Portal Is Here"
+// (2026-12-06) is the same India-only free coaching portal for Indian
+// exam aspirants as the 2026-12-04 Business Standard JEE/NEET item,
+// retold by another source with a title carrying neither JEE nor NEET.
+// The new rule matches the portal's brand name and the category phrase
+// "free coaching portal"; bare "free coaching" or bare "portal" alone
+// is deliberately NOT matched. Curated fixtures below are verbatim
+// title / summaryZh / points from the production getLearning response
+// captured 2026-12-07 (29 items); the Business Standard summary/points
+// are a realistic shape around its verbatim title (the stored text is
+// not in hand — only the title is quoted verbatim). TODAY is fixed at
+// 2026-12-07 so no deadline/intake rule can fire on these fixtures.
+
+function learnItem(p: {
+  title: string;
+  summaryZh: string;
+  points: string[];
+  audienceStage?: string;
+  fee?: string;
+  url?: string;
+  source?: string;
+  needsApplication?: boolean;
+  startHint?: string | null;
+  officialUrl?: string | null;
+}) {
+  return {
+    title: p.title,
+    summaryZh: p.summaryZh,
+    points: p.points,
+    audienceStage: p.audienceStage ?? "专科在读",
+    deadline: null,
+    needsApplication: p.needsApplication ?? false,
+    url: p.url ?? "https://example.com/course",
+    source: p.source ?? "Test",
+    fee: p.fee ?? "免费",
+    startHint: p.startHint ?? null,
+    category: "courses" as const,
+    officialUrl: p.officialUrl ?? null,
+  };
+}
+
+const TODAY = "2026-12-07";
+
+describe("isLearningNotActionable — Exam Prep Karo / free coaching portal", () => {
+  test("Rediff target item verbatim is filtered", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Exam Prep Karo: Free Coaching Portal Is Here",
+          summaryZh: "适合广大学生，提供备考资料、模拟测试、专家指导和答疑课程。",
+          points: [
+            "教育部推出了一个名为 Exam Prep Karo 的免费在线辅导门户网站。",
+            "为学生提供备考材料、模拟测试、专家指导和答疑课程。",
+          ],
+          audienceStage: "不限",
+          fee: "免费",
+          url: "https://www.rediff.com/getahead/report/exam-prep-karo-free-coaching-portal-is-here/20261207.htm",
+          source: "Rediff.com",
+          needsApplication: true,
+        }),
+        TODAY,
+      ),
+    ).toBe(true);
+  });
+
+  test("Dec 5 Business Standard JEE/NEET original (verbatim title) is filtered", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Education ministry launches free coaching portal for JEE, Neet aspirants",
+          summaryZh: "教育部为 JEE 和 NEET 考生推出免费辅导门户，提供模拟测试、学习资源和专家指导。",
+          points: ["为 JEE、NEET 考生提供免费辅导，包括模拟测试和学习资源。"],
+          audienceStage: "不限",
+          fee: "免费",
+          source: "Business Standard",
+          needsApplication: true,
+        }),
+        TODAY,
+      ),
+    ).toBe(true);
+  });
+
+  test("variant title without JEE/NEET is filtered by the phrase rule alone", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Education ministry launches free coaching portal for aspirants",
+          summaryZh: "教育部推出免费辅导门户，为考生提供备考材料、模拟测试和专家指导。",
+          points: ["为考生提供备考材料、模拟测试、专家指导和答疑课程。"],
+          audienceStage: "不限",
+          fee: "免费",
+          source: "Business Standard",
+          needsApplication: true,
+        }),
+        TODAY,
+      ),
+    ).toBe(true);
+  });
+
+  test("brand name alone filters (no 'free coaching portal' phrase)", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Exam Prep Karo launched for students",
+          summaryZh: "为学生提供备考资料和模拟测试。",
+          points: ["教育部推出 Exam Prep Karo，为学生提供备考材料。"],
+          audienceStage: "不限",
+          fee: "免费",
+          source: "Rediff.com",
+          needsApplication: true,
+        }),
+        TODAY,
+      ),
+    ).toBe(true);
+  });
+
+  test("Tsinghua 生活英语听说 verbatim survives (page writes Free / Join free)", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "生活英语听说（清华大学）",
+          summaryZh:
+            "清华大学《生活英语听说》：日常英语方向，练生活场景听说；2026 秋学期进行中，2026-07-23 ~ 2027-01-12，共 8 个单元、144 小节，另有 7 项直播回放；免费旁听，正课播放需免费报名后确认。",
+          points: [
+            "方向：日常英语（2026 年考试说明不考听力口语，这门课练日常听说）",
+            "免费旁听：课程页明确写 Free，共 8 个单元（Unit 1–8）、144 小节，60 天回看，另有 7 项直播回放；认证证书 ¥299。",
+            "正课播放需免费报名后确认：未登录未报名时点 Unit 1 小节三次均未打开播放器（无跳转、无音频、未弹登录提示），正课能否免费看需报名后才知道；Overview 预告片 4 分 09 秒能播、有声音。",
+            "清华大学 Fang Yang、Wenxia Zhang 开设；2026 秋学期进行中：2026-07-23 ~ 2027-01-12，报名开放（有“Join free”按钮）。",
+          ],
+          fee: "免费旁听，正课播放需免费报名后确认（认证证书 ¥299）",
+          url: "https://next.xuetangx.com/course/THU05021000376/31377218",
+          source: "学堂在线 · 清华大学",
+          startHint: "免费报名后从 Unit 1 开始",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("Khan Academy verbatim survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "可汗学院中文站（微分学 / 积分学 / 多变量微积分）",
+          summaryZh:
+            "免费的数学讲解+练习平台，中文界面：微分学、积分学、多变量微积分覆盖江西《高等数学及其应用》全部 6 个阶段；每技能做对 4 题中的 3 题升级，做题即时反馈+提示，另有测验与单元测试；视频为英文讲解配中文字幕/中文讲稿，练习题为中文。",
+          points: [
+            "免费：首页写明‘免费在线课程，讲解以及练习’‘对学生、教师和家庭永远免费’。",
+            "第 1 阶段（函数、极限和连续）：站内进‘微分学 Unit 1 极限与连续’。",
+            "第 2 阶段（一元函数微分学）：导数的定义视频（中文字幕）https://zh.khanacademy.org/math/differential-calculus/dc-diff-intro/dc-derivative-intro/v/calculus-derivatives-2-5-new-hd-version ；函数分析单元（中值定理、极值、单调、凹凸拐点）https://zh.khanacademy.org/math/differential-calculus/dc-analytic-app/dc-candidates-test 。",
+            "第 3 阶段（一元函数积分学）：积分单元 https://zh.khanacademy.org/math/integral-calculus/ic-integration/ic-common-indefinite-integrals 。",
+            "第 4 阶段（常微分方程）：站内进‘积分学·微分方程’。",
+            "第 5 阶段（多元函数微分学）：站内进‘多变量微积分·偏导数’。",
+            "第 6 阶段（二重积分）：双积分文章 https://zh.khanacademy.org/math/multivariable-calculus/integrating-multivariable-functions/double-integrals-a/a/double-integrals ，含‘自己试试！’练习。",
+            "注意：从中国访问可能加载偏慢，视频流畅播放未实测。",
+          ],
+          fee: "免费",
+          url: "https://zh.khanacademy.org/",
+          source: "可汗学院（非营利）",
+          startHint: "从‘微分学 Unit 1 极限与连续’开始（第 1 阶段）",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("P1 思政 verbatim survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "思想道德与法治 — 首都经济贸易大学",
+          summaryZh:
+            "首都经济贸易大学《思想道德与法治》：政治第 1 部分全覆盖（绪论＋6 章）；开课中 2026/09/15–2026/12/31，16 周，3万+ 人选课；2026-12-31 结课，之后能否回放未确认（2026-12-07 核实：页面全文没写‘回放’‘结课后’‘可回看’），适用年份 2026·往年参考。",
+          points: [
+            "政治第 1 部分全部：绪论＋6 章（人生真谛、远大理想、优良传统、价值要求、道德规范、法治思想，含宪法、法治思维、法律权利与义务），适用年份 2026·往年参考。",
+            "不覆盖毛概、习概、二十大/四中全会精神、时事政治——那几部分见同栏另两门政治课。",
+            "开课中：2026/09/15–2026/12/31，16 周，3万+ 人选课；2026-12-31 即结课，之后能否回放未确认（2026-12-07 核实：页面全文没写‘回放’‘结课后’‘可回看’）。",
+            "介绍页免登录可看；点‘现在去学习’转到中国大学 MOOC 同课（第 15 次开课，进行至第 12 周/共 16 周），仍免登录可看；实际看课需点‘立即参加’，是否强制登录未确认（2026-12-07 核实）；中文授课。",
+            "费用口径经课程页原文核实（2026-12-07）：课程页未写‘免费’二字，也未标价、无证书收费说法；智慧教育平台免费课程，学习免费；证书是否收费未说明。",
+          ],
+          fee: "智慧教育平台免费课程，学习免费；课程页未写‘免费’二字，也未标价",
+          url: "https://higher.smartedu.cn/course/6a823489b44e493c76f69162",
+          source: "国家高等教育智慧教育平台（爱课程）· 首都经济贸易大学",
+          startHint: "从绪论开始",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("P2 毛概 verbatim survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "毛泽东思想和中国特色社会主义理论体系概论（秦永芳）— 桂林电子科技大学",
+          summaryZh:
+            "桂林电子科技大学《毛泽东思想和中国特色社会主义理论体系概论》（秦永芳）：政治第 2 部分全覆盖，另含第 3 部分习概早期章节；开课中 2026/10/12–2027/01/04，第 16 次开课，进行至第 9 周/共 12 周，2810 人参加；链接是 /learn/ 学习页，未登录打开转到 SPOC 课程介绍页、免登录可看（2026-12-07 核实），适用年份 2026·往年参考。",
+          points: [
+            "政治第 2 部分全部：绪论＋毛泽东思想、新民主主义革命、社会主义改造、社会主义道路初步探索、邓小平理论、「三个代表」、科学发展观；另含第 3 部分习概早期章节，适用年份 2026·往年参考。",
+            "不覆盖思想道德与法治、二十大/四中全会最新精神、时事政治。",
+            "注意：本链接是 /learn/ 学习页（非 /course/ 详情页），未登录打开转到 SPOC 课程介绍页，免登录可看（2026-12-07 核实）。",
+            "开课中：2026年10月12日~2027年01月04日，第 16 次开课，进行至第 9 周/共 12 周，2810 人参加（2026-12-07 核实）。",
+            "回放未确认：页面全文无‘回放’字样（2026-12-07 核实）。",
+            "介绍页免登录可看；点封面‘播放’出现播放器但视频未实际播放（00:00/00:00 一直转圈），也未弹出登录要求，实际看课是否需要登录未确认（2026-12-07 核实）；中文授课。",
+            "平台课程学习免费；课程页未写‘免费’二字，也未标价；证书只写成绩要求（60–84 分合格证书，85 分以上优秀证书），证书是否收费页面没写（2026-12-07 核实）。",
+          ],
+          fee: "平台课程学习免费；证书收费页面没写（2026-12-07 核实）",
+          url: "https://www.icourse163.org/learn/GLIET-1206637827",
+          source: "中国大学MOOC · 桂林电子科技大学",
+          startHint: "从绪论开始",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("P3 习概 verbatim survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "习近平新时代中国特色社会主义思想概论 — 南京大学（与国防科技大学联合）",
+          summaryZh:
+            "南京大学《习近平新时代中国特色社会主义思想概论》（与国防科技大学联合）：政治第 3 部分全覆盖（导论＋17 章），是本轮唯一明确覆盖第 4 部分的候选——课程介绍原文写「将党的二十届三中全会、四中全会以及2025年中央经济工作会议精神全面融入教学内容」；开课中 2026/08/28–2026/12/31，第 2 次开课，进行至第 15 周/共 18 周，4159 人参加（2026-12-07 核实），适用年份 2026·往年参考。",
+          points: [
+            "政治第 3 部分全部：导论＋17 章（新时代、中国式现代化、党的全面领导、以人民为中心、全面深化改革开放、高质量发展、教育科技人才、全过程人民民主、依法治国、文化强国、民生、生态文明、国家安全、国防军队、「一国两制」、大国外交、全面从严治党），适用年份 2026·往年参考。",
+            "同时是本轮唯一明确覆盖第 4 部分的候选：课程介绍原文写「将党的二十届三中全会、四中全会以及2025年中央经济工作会议精神全面融入教学内容」。",
+            "不覆盖思想道德与法治、毛概前两篇、时事政治。",
+            "开课中：2026年08月28日 ~ 2026年12月31日，第 2 次开课，进行至第 15 周/共 18 周，4159 人参加，4.9 分 195 条评价；链接 tid=1488209454 仍可正常打开，未过期失效（2026-12-07 核实）。",
+            "回放未确认：页面全文无‘回放’字样（2026-12-07 核实）。",
+            "课程页免登录可看；实际看课需点‘立即参加’，是否强制登录未确认（2026-12-07 核实）；中文授课。",
+            "平台课程学习免费；课程页未写‘免费’二字；认证证书要付费，页面原文‘完成实名认证并支付后，系统将自动生成并发送电子版认证证书。电子版认证证书生成后不支持退费。’（2026-12-07 核实）。",
+          ],
+          fee: "平台课程学习免费，仅认证证书付费",
+          url: "https://www.icourse163.org/course/NJU-1475080162?tid=1488209454",
+          source: "中国大学MOOC · 南京大学（与国防科技大学联合）",
+          startHint: "从导论开始",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("I2 东北石油大学计算机基础 verbatim survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "大学计算机基础 — 东北石油大学（吴雅娟等）",
+          summaryZh:
+            "东北石油大学《大学计算机基础》（吴雅娟等）：信息技术要点一、二、四、五、七有对应章节，要点三部分覆盖；不覆盖要点六信息安全；另有数据库、数据结构、Python 超纲内容；已结课 2026/03/26–2026/09/26（以学银在线页为准），1万+ 人选课，回放未确认（2026-12-07 核实）；版本较旧（Windows 7），适用年份 2026·往年参考。",
+          points: [
+            "要点一（计算机概述、信息的表示与运算、计算模型与计算原理、算法基础）、要点二（操作系统章：Windows 7 基本操作、文件和文件夹管理）全覆盖，适用年份 2026·往年参考。",
+            "要点三部分覆盖（Office 实验和测验章）、要点四（计算机网络基础章）、要点五（多媒体应用技术章：多媒体基础知识＋Photoshop 基础与工具）、要点七（计算机前沿技术章：物联网、云计算、大数据、人工智能、区块链）。",
+            "不覆盖要点六信息安全（大纲无专门章节）。",
+            "超纲内容：数据库基础、数据结构、Python 程序设计——学信息技术时可跳过。",
+            "已结课（2026/03/26–2026/09/26，以学银在线页为准；智慧教育平台页有一次刷新显示 2026/03/25–2026/09/25，相差一天），1万+ 人选课；回放未确认——点‘现在去学习’转到学银在线详情页（按钮显示‘已结束’），章节目录免登录可看，点‘1.1 计算机概述’后未出现视频播放器、也未跳转登录页，结课后实际能否看视频仍未确认（2026-12-07 核实）；版本较旧（Windows 7）。",
+            "介绍和章节目录免登录可看；实际看视频是否需要注册登录未确认（2026-12-07 核实）；中文授课。",
+            "费用口径经课程页原文核实（2026-12-07）：两页全文均无‘免费’字样，也未标价；智慧教育平台免费课程，学习免费；证书是否收费未说明。",
+          ],
+          fee: "智慧教育平台免费课程，学习免费；课程页未写‘免费’二字，也未标价",
+          url: "https://www.chinaooc.com.cn/course/69caeff595df98bb2746a77f",
+          source: "国家高等教育智慧教育平台（学银在线）· 东北石油大学",
+          startHint: "从计算机概述章开始",
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("bare 'free coaching' without the portal phrase survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Free coaching for English learners",
+          summaryZh: "Free one-to-one coaching to practise everyday English conversation, with weekly practice exercises.",
+          points: ["每周一次免费辅导，练日常英语口语，配每周练习题。"],
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
+  });
+
+  test("bare 'portal' without free coaching survives", () => {
+    expect(
+      isLearningNotActionable(
+        learnItem({
+          title: "Student portal open for applications",
+          summaryZh:
+            "The student portal is now open for applications for the new term; free English courses and practice exercises are available to start right away.",
+          points: ["免费英语课程与练习题，可直接开始学习。"],
+        }),
+        TODAY,
+      ),
+    ).toBe(false);
   });
 });
