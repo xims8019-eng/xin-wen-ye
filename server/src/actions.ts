@@ -5656,6 +5656,21 @@ export function buildWorldDailyOrder(dailyPool: WorldItem[]): WorldItem[] {
   return dailyOrder;
 }
 
+/**
+ * 每日 5 条必须全部在全部 40 条里（2026-12-07）：每日是按话题轮询挑的，
+ * 全部是按时间取前 40，排序不同会让每日里的旧条目掉出全部。
+ * 先过滤出 URL 在全部里的每日条目，不足 5 条时按全部的顺序补足到 5 条。
+ */
+function constrainWorldDailyToAll(daily: WorldItem[], all: WorldItem[]): WorldItem[] {
+  const allUrls = new Set(all.map((it) => it.url));
+  const kept = daily.filter((it) => allUrls.has(it.url));
+  for (const it of all) {
+    if (kept.length >= 5) break;
+    if (!kept.some((k) => k.url === it.url)) kept.push(it);
+  }
+  return kept.slice(0, 5);
+}
+
 function titleKey(title: string): string {
   return title.replace(/[\s\p{P}]/gu, "").slice(0, 14);
 }
@@ -5729,18 +5744,25 @@ async function loadMyWorld(ctx: Ctx, force: boolean): Promise<{ daily: WorldItem
   // 新源重建池子；旧缓存挡不住新配比。
   const scopeCached = (data: { daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }) => {
     const scoped = (list: WorldItem[]) => list.map(withWorldScope);
+    // 先算全部 40 条，再约束每日 5 条：每日必须全部在全部里
+    // （2026-12-07：每日是话题轮询挑的，全部是按时间取前 40，
+    // 排序不同会让每日里的旧条目掉出全部；旧缓存读回时同样约束）。
+    const all = applyWorldQuota(
+      scoped(data.all).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
+      40,
+      WORLD_MAX_DOMESTIC_ALL,
+    );
     return {
-      daily: applyWorldQuota(
-        scoped(data.daily).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
-        5,
-        WORLD_MAX_DOMESTIC_DAILY,
+      daily: constrainWorldDailyToAll(
+        applyWorldQuota(
+          scoped(data.daily).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
+          5,
+          WORLD_MAX_DOMESTIC_DAILY,
+        ),
+        all,
       ),
       weekly: scoped(data.weekly),
-      all: applyWorldQuota(
-        scoped(data.all).filter((it) => !isWorldDomesticBlocked(it) && !isWorldShoppingFiller(it)),
-        40,
-        WORLD_MAX_DOMESTIC_ALL,
-      ),
+      all,
     };
   };
   if (!force) {
@@ -5879,9 +5901,14 @@ async function loadMyWorld(ctx: Ctx, force: boolean): Promise<{ daily: WorldItem
   // items later in it. Domestic may be 0 when no major domestic item
   // is in the pool. The 科技 slot prefers the newest TechCrunch item
   // (see buildWorldDailyOrder).
-  const daily = applyWorldQuota(buildWorldDailyOrder(dailyPool), 5, WORLD_MAX_DOMESTIC_DAILY);
   const weekly = merged.filter((it) => it.weekly).sort(byTime).slice(0, 9);
   const all = ensureWorldSourceSlots(applyWorldQuota(merged.sort(byTime), 40, WORLD_MAX_DOMESTIC_ALL), merged, 40);
+  // 每日 5 条必须全部在全部 40 条里（2026-12-07）：先算全部再约束每日，
+  // 不足 5 条时按全部的顺序补足。
+  const daily = constrainWorldDailyToAll(
+    applyWorldQuota(buildWorldDailyOrder(dailyPool), 5, WORLD_MAX_DOMESTIC_DAILY),
+    all,
+  );
   if (all.length === 0) {
     await noteRefreshFailure(ctx, "我关注的世界");
     const stale = await readCacheStale<{ daily: WorldItem[]; weekly: WorldItem[]; all: WorldItem[] }>(ctx, "world:all:v3");
@@ -7997,16 +8024,37 @@ async function loadHotLists(ctx: Ctx, force: boolean): Promise<{ sources: HotSou
       return items.length ? { id: "weibo", label: "微博热搜", items } : null;
     })(),
     (async () => {
-      const j = (await fetchJson("https://top.baidu.com/api/board?platform=wise&tab=realtime")) as {
-        data?: { cards?: Array<{ content?: Array<{ word?: string; url?: string }> }> };
+      // 百度接口返回嵌套结构 data.cards[].content[].content[].word/url
+      // （2026-12-07 实测；旧的扁平 content[].word 也兼容）：递归收集，
+      // 抓不到时返回 null 由调用方跳过该平台，不造假数据。
+      const j = (await fetchJson("https://top.baidu.com/api/board?platform=wise&tab=realtime")) as unknown;
+      const found: Array<{ word: string; url: string }> = [];
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          for (const n of node) walk(n);
+          return;
+        }
+        if (node && typeof node === "object") {
+          const rec = node as Record<string, unknown>;
+          if (typeof rec.word === "string" && rec.word) {
+            found.push({
+              word: rec.word,
+              url:
+                typeof rec.url === "string" && rec.url
+                  ? rec.url
+                  : `https://www.baidu.com/s?wd=${encodeURIComponent(rec.word)}`,
+            });
+          }
+          for (const v of Object.values(rec)) walk(v);
+        }
       };
-      const flat = (j.data?.cards ?? []).flatMap((c) => c.content ?? []);
-      const items = flat.slice(0, 20).map((r, i) => ({
+      walk(j);
+      const items = found.slice(0, 20).map((r, i) => ({
         rank: i + 1,
-        title: r.word ?? "",
-        url: r.url ?? `https://www.baidu.com/s?wd=${encodeURIComponent(r.word ?? "")}`,
+        title: r.word,
+        url: r.url,
         heat: null,
-      })).filter((it) => it.title);
+      }));
       return items.length ? { id: "baidu", label: "百度热搜", items } : null;
     })(),
     (async () => {
@@ -8892,7 +8940,7 @@ export const Actions = {
   }),
 
   getHotLists: defineAction({
-    description: "Returns the 综合热榜： platform hot lists （微博/百度/头条/B站） with each platform's own ranking. Shown at the bottom of the homepage, collapsed by default (restored 2026-11-22 at the user's request; the entertainment news category stays removed).",
+    description: "Returns the 综合热榜： platform hot lists （微博/百度/头条/B站，最多四平台） with each platform's own ranking. Shown at the bottom of the homepage, collapsed by default (restored 2026-11-22 at the user's request; the entertainment news category stays removed). A platform whose fetch fails or returns no items is skipped, so fewer than four may show.",
     request: z.object({ force: z.boolean().default(false) }),
     response: z.object({
       asOf: z.string(),
