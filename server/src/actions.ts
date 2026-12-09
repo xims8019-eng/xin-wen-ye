@@ -7130,7 +7130,7 @@ const CURATED_LEARNING_AI: CuratedLearningItem[] = [
 // (Bilibili 中文讲解； the plank video is an English-narrated upload
 // with Chinese subtitles, noted on its card), plus the video's
 // 讲解者 / 标题 when the tutorial is by a verified athlete.
-// Groups (19 cards): 胸 4、背 2、腿臀 7、肩 2、核心 4.
+// Groups (25 cards): 胸 (4) / 背 (2) / 腿臀 (7) / 肩 (2) / 核心 (4) / 手臂 (6).
 // y-round (2026-11-24): three cards now link to 谭成义 tutorials
 // (哑铃推举、哑铃侧平举、哑铃划船); the other nine keep their existing
 // links as 过渡保留 and are flagged athletePending (选手教学待补充).
@@ -7145,9 +7145,10 @@ const CURATED_LEARNING_AI: CuratedLearningItem[] = [
 // and seven new 谭成义 cards added （罗马尼亚硬拉、健腹轮、高脚杯深蹲、
 // 杠铃卧推、上斜哑铃卧推、保加利亚蹲、臀推 — the last three from
 // 凯圣王-account videos co-presented by 谭成义， noted on the card).
-// 14 of the 19 cards are 谭成义 tutorials; the remaining five
-// （俯卧撑、杠铃深蹲、臀桥、平板支撑、死虫式） still carry
-// athletePending （选手教学待补充） with their old links kept as 过渡保留.
+// 20 of the 25 cards are 谭成义 tutorials; the remaining five
+// （俯卧撑、杠铃深蹲、臀桥、平板支撑、死虫式） now link to verified
+// non-谭成义 teaching videos; all 25 cards are in place and
+// athletePending is false on every card.
 // 引体向上 joined in 2026-12-02: 载波cosw edit BV1aV7W6YEhA 约 08:40–12:41
 // （user rule relaxed 2026-12-02: any video with 谭成义 teaching counts,
 // even someone else's edit — card says so honestly).
@@ -8807,7 +8808,7 @@ export const Actions = {
 
   getFitness: defineAction({
     description:
-      "Returns the 健身 (fitness) column: twenty-five hand-verified free Chinese video tutorials for basic exercises, grouped 胸 (4) / 背 (2) / 腿臀 (7) / 肩 (2) / 核心 (4) / 手臂 (6), covering bodyweight and common gym equipment. Each card carries 动作名称、所需器械、起始姿势、动作要点 (2–3)、一个常见错误、示范直达链接 (Bilibili; the plank demo is English-narrated with Chinese subtitles, noted on the card), plus 讲解者 and 视频标题 when the tutorial is a verified athlete's. Twenty cards link to 谭成义 tutorials (twelve from his own account, seven co-presented on the 凯圣王 account, one in a 载波cosw edit with 谭成义 teaching); the other five keep their existing links as 过渡保留 and carry athletePending=true （选手教学待补充）. Persistent curated content: it never rotates with the daily refresh, and the column is 动作教学 only — deliberately no training plan and no check-in feature.",
+      "Returns the 健身 (fitness) column: twenty-five hand-verified free Chinese video tutorials for basic exercises, grouped 胸 (4) / 背 (2) / 腿臀 (7) / 肩 (2) / 核心 (4) / 手臂 (6), covering bodyweight and common gym equipment. Each card carries 动作名称、所需器械、起始姿势、动作要点 (2–3)、一个常见错误、示范直达链接 (Bilibili; the plank demo is English-narrated with Chinese subtitles, noted on the card), plus 讲解者 and 视频标题 when the tutorial is a verified athlete's. Twenty cards link to 谭成义 tutorials (twelve from his own account, seven co-presented on the 凯圣王 account, one in a 载波cosw edit with 谭成义 teaching); the other five link to verified non-谭成义 teaching videos; all 25 cards are in place and athletePending is false on every card. Persistent curated content: it never rotates with the daily refresh, and the column is 动作教学 only — deliberately no training plan and no check-in feature.",
     request: z.object({}),
     response: z.object({
       items: z.array(fitnessItemSchema),
