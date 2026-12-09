@@ -910,6 +910,7 @@ const FITNESS_GROUPS: Array<{ id: string; label: string }> = [
   { id: "腿臀", label: "腿臀" },
   { id: "肩", label: "肩" },
   { id: "核心", label: "核心" },
+  { id: "手臂", label: "手臂" },
 ];
 
 function FitnessCard({ item }: { item: FitnessItem }) {
