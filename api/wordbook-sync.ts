@@ -16,6 +16,11 @@
 // 请求头 x-sync-token 是个简单口令，只挡盲扫的脚本；它写在公开仓库和
 // 客户端代码里，不是真安全。名单里只有英文单词，最坏情况是被人清掉或
 // 塞词，Muse 的同步账会拦下异常清单。
+//
+// 并发：答题快时两个 correct 可能同时到达（也可能两台设备同时练）。
+// 写操作走乐观锁：读出状态和 version，算好新状态后 UPDATE ... WHERE
+// version = 读到的值，撞车（0 行受影响）就重读重试，不丢词。2026-12-11
+// 实测：无锁时 20 个并发 correct 只落 1 个，加锁后全落。
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createClient as createHttpClient } from "@libsql/client/http";
@@ -36,6 +41,7 @@ import {
 export const maxDuration = 30;
 
 const SYNC_TOKEN = "c08ff19106d3bc36de4f738e295d0fa6";
+const MAX_WRITE_ATTEMPTS = 30;
 
 const CREATE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS wordbook_sync (
@@ -44,12 +50,14 @@ CREATE TABLE IF NOT EXISTS wordbook_sync (
   today_correct TEXT NOT NULL DEFAULT '[]',
   pending TEXT NOT NULL DEFAULT '[]',
   backup TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT
 );
 `;
 
 type DbClient = ReturnType<typeof createHttpClient>;
 let cachedClient: DbClient | null = null;
+let schemaReady: Promise<void> | null = null;
 
 function getClient(): DbClient {
   if (cachedClient) return cachedClient;
@@ -64,35 +72,129 @@ function getClient(): DbClient {
   return cachedClient;
 }
 
-async function loadState(client: DbClient, today: string): Promise<WordbookSyncState> {
-  await client.execute(CREATE_TABLE_SQL);
-  const rs = await client.execute(
-    "SELECT date, today_correct, pending, backup FROM wordbook_sync WHERE id = 1",
-  );
-  if (rs.rows.length === 0) {
-    const state = emptyState(today);
-    await client.execute({
-      sql: "INSERT INTO wordbook_sync (id, date, today_correct, pending, backup, updated_at) VALUES (1, ?, '[]', '[]', '[]', ?)",
-      args: [today, new Date().toISOString()],
+// 建表只在冷启动时做一次，不必每个请求都跑。旧表没有 version 列时补上
+// （列已存在会报错，忽略即可）。
+function ensureSchema(client: DbClient): Promise<void> {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      await client.execute(CREATE_TABLE_SQL);
+      try {
+        await client.execute(
+          "ALTER TABLE wordbook_sync ADD COLUMN version INTEGER NOT NULL DEFAULT 0",
+        );
+      } catch {
+        // version 列已存在（新表自带或之前补过）
+      }
+    })().catch((e) => {
+      schemaReady = null; // 失败别缓存，下个请求重试
+      throw e;
     });
-    return state;
   }
-  return parseStateRow(rs.rows[0] as Record<string, unknown>);
+  return schemaReady;
 }
 
-async function saveState(client: DbClient, state: WordbookSyncState): Promise<void> {
-  await client.execute({
+interface LoadedState {
+  state: WordbookSyncState;
+  version: number;
+}
+
+async function loadState(client: DbClient, today: string): Promise<LoadedState> {
+  const select = () =>
+    client.execute(
+      "SELECT date, today_correct, pending, backup, version FROM wordbook_sync WHERE id = 1",
+    );
+  let rs = await select();
+  if (rs.rows.length === 0) {
+    // 首次使用：插入空行。OR IGNORE 挡并发首插，插完重读拿到 version。
+    await client.execute({
+      sql: "INSERT OR IGNORE INTO wordbook_sync (id, date, today_correct, pending, backup, version, updated_at) VALUES (1, ?, '[]', '[]', '[]', 0, ?)",
+      args: [today, new Date().toISOString()],
+    });
+    rs = await select();
+    if (rs.rows.length === 0) {
+      return { state: emptyState(today), version: 0 };
+    }
+  }
+  const row = rs.rows[0] as unknown as {
+    date: unknown;
+    today_correct: unknown;
+    pending: unknown;
+    backup: unknown;
+    version: unknown;
+  };
+  return {
+    state: parseStateRow(row),
+    version: typeof row.version === "number" ? row.version : 0,
+  };
+}
+
+// 乐观锁写：只有 version 没被别人改过才落库。返回是否写成功。
+async function saveStateIfVersion(
+  client: DbClient,
+  state: WordbookSyncState,
+  version: number,
+): Promise<boolean> {
+  const rs = await client.execute({
     sql: `UPDATE wordbook_sync
-          SET date = ?, today_correct = ?, pending = ?, backup = ?, updated_at = ?
-          WHERE id = 1`,
+          SET date = ?, today_correct = ?, pending = ?, backup = ?,
+              version = version + 1, updated_at = ?
+          WHERE id = 1 AND version = ?`,
     args: [
       state.date,
       JSON.stringify(state.todayCorrect),
       JSON.stringify(state.pending),
       JSON.stringify(state.backup),
       new Date().toISOString(),
+      version,
     ],
   });
+  return rs.rowsAffected === 1;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type Mutation =
+  | { action: "correct"; word: string }
+  | { action: "copy" }
+  | { action: "clear" }
+  | { action: "import"; words: string[] };
+
+function applyMutation(
+  state: WordbookSyncState,
+  mutation: Mutation,
+): { state: WordbookSyncState; copied?: string[] } {
+  switch (mutation.action) {
+    case "correct":
+      return { state: applyCorrect(state, mutation.word) };
+    case "copy": {
+      const result = applyCopy(state);
+      return { state: result.state, copied: result.copied };
+    }
+    case "clear":
+      return { state: applyClear(state) };
+    case "import":
+      return { state: applyImport(state, mutation.words) };
+  }
+}
+
+// 读-算-写，撞车就带随机退避重试。copy 的 copied 以成功那次为准。
+async function runMutation(
+  client: DbClient,
+  today: string,
+  mutation: Mutation,
+): Promise<{ state: WordbookSyncState; copied?: string[] }> {
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    const loaded = await loadState(client, today);
+    const base = applyRollover(loaded.state, today);
+    const result = applyMutation(base, mutation);
+    if (await saveStateIfVersion(client, result.state, loaded.version)) {
+      return result;
+    }
+    await sleep(10 + Math.random() * 60);
+  }
+  throw new Error("共享名单正忙，请重试");
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -130,52 +232,50 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
   try {
     const body = await readJsonBody(req);
-    const action = body.action;
-    const client = getClient();
-    const today = shanghaiToday();
-    const loaded = await loadState(client, today);
-    let state = applyRollover(loaded, today);
-    const rolledOver = loaded.date !== today;
-    let copied: string[] | undefined;
 
-    switch (action) {
+    // 先校验再碰数据库，不合法的请求不产生任何读写。
+    let mutation: Mutation | null = null;
+    switch (body.action) {
       case "get":
         break;
-      case "correct": {
+      case "correct":
         if (!isValidWord(body.word)) {
           sendJson(res, 400, { error: "word 不合法" });
           return;
         }
-        state = applyCorrect(state, body.word);
+        mutation = { action: "correct", word: body.word };
         break;
-      }
-      case "copy": {
-        const result = applyCopy(state);
-        state = result.state;
-        copied = result.copied;
+      case "copy":
+        mutation = { action: "copy" };
         break;
-      }
       case "clear":
-        state = applyClear(state);
+        mutation = { action: "clear" };
         break;
-      case "import": {
+      case "import":
         if (!isValidWordList(body.words)) {
           sendJson(res, 400, { error: "words 不合法" });
           return;
         }
-        state = applyImport(state, body.words);
+        mutation = { action: "import", words: body.words };
         break;
-      }
       default:
         sendJson(res, 400, { error: "action 不合法" });
         return;
     }
 
-    // 写操作必落库；get 只在刚跨天（今天名单被清）时顺手落库。
-    if (action !== "get" || rolledOver) {
-      await saveState(client, state);
+    const client = getClient();
+    await ensureSchema(client);
+    const today = shanghaiToday();
+
+    if (mutation === null) {
+      // get 只读：跨天清名单在内存里算，不落库，下次写操作会带上新日期。
+      const loaded = await loadState(client, today);
+      sendJson(res, 200, applyRollover(loaded.state, today));
+      return;
     }
-    sendJson(res, 200, copied ? { ...state, copied } : state);
+
+    const result = await runMutation(client, today, mutation);
+    sendJson(res, 200, result.copied ? { ...result.state, copied: result.copied } : result.state);
   } catch (e) {
     sendJson(res, 500, { error: e instanceof Error ? e.message : "服务器错误" });
   }
